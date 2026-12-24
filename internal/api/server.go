@@ -165,6 +165,9 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/v2/users/{id}", s.handleDeleteUser)
 	mux.HandleFunc("PATCH /api/v2/users/{id}/password", s.handleAdminResetPassword)
 
+	// Server-side directory browser for the library folder picker (admin only).
+	mux.HandleFunc("GET /api/v1/filesystem", s.handleBrowseFilesystem)
+
 	// Libraries.
 	mux.HandleFunc("GET /api/v1/libraries", s.handleListLibraries)
 	mux.HandleFunc("POST /api/v1/libraries", s.handleCreateLibrary)

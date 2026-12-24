@@ -1218,10 +1218,75 @@
       <div class="modal-head"><div><h3>${isEdit ? '编辑资料库' : '添加资料库'}</h3><p>${isEdit ? '修改名称或目录路径。修改路径后请重新扫描。' : '指定服务器上的一个漫画目录，创建后立即扫描。'}</p></div><button class="icon-btn" data-close-modal aria-label="关闭">${icon('x')}</button></div>
       <form id="libForm" class="modal-body">
         <div class="field"><label for="libName">资料库名称</label><input id="libName" required maxlength="60" value="${esc(lib?.name || '')}" placeholder="例如：我的漫画"></div>
-        <div class="field"><label for="libRoot">漫画文件夹路径</label><input id="libRoot" required value="${esc(lib?.root || '')}" placeholder="/comics" class="mono"><div class="hint">服务器上的绝对路径。Docker 部署时请填容器内路径，默认挂载点为 <span class="mono">/comics</span>。</div></div>
+        <div class="field"><label for="libRoot">漫画文件夹路径</label>
+          <div class="path-pick-row">
+            <input id="libRoot" required value="${esc(lib?.root || '')}" placeholder="/comics" class="mono">
+            <button type="button" class="btn btn-outline" id="libBrowseBtn">${icon('folder', 15)} 浏览…</button>
+          </div>
+          <div class="hint">服务器上的绝对路径。Docker 部署时请填容器内路径，默认挂载点为 <span class="mono">/comics</span>；也可以点「浏览…」直接选文件夹。</div>
+          <div class="dir-picker" id="libPicker" hidden>
+            <div class="dir-picker-bar">
+              <span class="dir-picker-path mono" id="libPickerPath">/</span>
+              <div class="dir-picker-actions">
+                <button type="button" class="btn btn-sm btn-ghost" id="libPickerUp">${icon('arrowLeft', 14)} 上一级</button>
+                <button type="button" class="btn btn-sm btn-primary" id="libPickerChoose">选择此文件夹</button>
+              </div>
+            </div>
+            <div class="dir-picker-list" id="libPickerList"></div>
+          </div>
+        </div>
         <div class="form-error" id="libErr" style="display:none"></div>
         <div class="modal-foot"><button type="button" class="btn btn-ghost" data-close-modal>取消</button><button type="submit" class="btn btn-primary" id="libSubmit">${isEdit ? '保存修改' : icon('refresh', 15) + ' 创建并扫描'}</button></div>
       </form>`);
+    const picker = $('#libPicker'), pickerList = $('#libPickerList'), pickerPathEl = $('#libPickerPath');
+    const pickerUp = $('#libPickerUp'), pickerChoose = $('#libPickerChoose');
+    let currentDir = '', lastParent = '';
+    const isDriveRoot = (p) => /^[A-Za-z]:[\\/]?$/.test(p || '');
+    function renderPickerDirs(data) {
+      currentDir = data.path || '';
+      lastParent = data.parent || '';
+      pickerPathEl.textContent = currentDir || '选择磁盘';
+      pickerUp.disabled = !(lastParent || isDriveRoot(currentDir));
+      pickerChoose.disabled = !currentDir;
+      pickerList.innerHTML = '';
+      if (!data.directories || !data.directories.length) {
+        pickerList.innerHTML = `<div class="dir-picker-empty">${currentDir ? '这个文件夹里没有子文件夹' : '没有可用的文件夹'}</div>`;
+        return;
+      }
+      data.directories.forEach((d) => {
+        const b = document.createElement('button');
+        b.type = 'button'; b.className = 'dir-item';
+        b.innerHTML = `${icon('folder', 16)}<span>${esc(d.name)}</span>${icon('chevronRight', 14)}`;
+        b.addEventListener('click', () => loadPicker(d.path, false));
+        pickerList.appendChild(b);
+      });
+    }
+    async function loadPicker(path, fallbackToRoot) {
+      pickerList.innerHTML = `<div class="dir-picker-empty"><span class="spinner"></span> 读取中…</div>`;
+      pickerUp.disabled = true; pickerChoose.disabled = true;
+      try {
+        const data = await api(`/api/v1/filesystem?path=${encodeURIComponent(path || '')}`);
+        renderPickerDirs(data);
+      } catch (ex) {
+        if (fallbackToRoot && path) { loadPicker('', false); return; }
+        currentDir = ''; lastParent = '';
+        pickerPathEl.textContent = path || '';
+        pickerList.innerHTML = `<div class="dir-picker-empty">${esc(ex.message || '无法读取目录')}</div>`;
+      }
+    }
+    $('#libBrowseBtn').addEventListener('click', () => {
+      picker.hidden = !picker.hidden;
+      if (!picker.hidden) loadPicker($('#libRoot').value.trim(), true);
+    });
+    pickerUp.addEventListener('click', () => {
+      if (!currentDir) return;
+      loadPicker(isDriveRoot(currentDir) ? '' : lastParent, false);
+    });
+    pickerChoose.addEventListener('click', () => {
+      if (!currentDir) return;
+      $('#libRoot').value = currentDir;
+      picker.hidden = true;
+    });
     $('#libForm').addEventListener('submit', async (e) => {
       e.preventDefault();
       const err = $('#libErr'); err.style.display = 'none';

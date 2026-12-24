@@ -58,7 +58,7 @@ func main() {
 		libName   = flag.String("library-name", env("LIBRARY_NAME", "漫画库"), "name of the auto-created library")
 		scanStart = flag.Bool("scan-on-startup", envBool("SCAN_ON_STARTUP", false), "scan libraries in the background at startup")
 		scanEvery = flag.Int("scan-interval-minutes", envInt("SCAN_INTERVAL_MINUTES", 0), "periodic rescan interval in minutes (0 disables)")
-		autoLib   = flag.Bool("auto-library", envBool("AUTO_LIBRARY", env("LIBRARY_DIR", "") != ""), "automatically create a library for LIBRARY_DIR when no library with that root exists")
+		autoLib   = flag.Bool("auto-library", envBool("AUTO_LIBRARY", true), "automatically create a library for LIBRARY_DIR when no library with that root exists")
 		showVer   = flag.Bool("version", false, "print version and exit")
 	)
 	flag.Parse()
