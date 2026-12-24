@@ -202,6 +202,22 @@ func (s *Server) handleNextBook(w http.ResponseWriter, r *http.Request) {
 	s.handleAdjacentBook(w, r, 1)
 }
 
+// handleBookChapters returns the navigable chapters derived from folders inside
+// one archive. The archive remains a single book for Komga clients; Nook's own
+// reader uses this extension endpoint to let readers jump between sections.
+func (s *Server) handleBookChapters(w http.ResponseWriter, r *http.Request) {
+	b, err := s.getLiveBook(r.PathValue("id"))
+	if err != nil {
+		writeStoreError(w, r, err)
+		return
+	}
+	chapters := b.Chapters
+	if chapters == nil {
+		chapters = []model.Chapter{}
+	}
+	writeJSON(w, http.StatusOK, chapters)
+}
+
 func (s *Server) handleBookPages(w http.ResponseWriter, r *http.Request) {
 	b, err := s.getLiveBook(r.PathValue("id"))
 	if err != nil {

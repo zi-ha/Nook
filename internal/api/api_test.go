@@ -788,4 +788,61 @@ func TestArchiveSingleBookModel(t *testing.T) {
 	if len(pages) != 2 || pages[0].Number != 1 || pages[0].FileName != "001.png" || pages[1].Number != 2 {
 		t.Fatalf("pages of nested archive should belong to the same book in order: %+v", pages)
 	}
+
+	// Nook's reader extension exposes the archive's folders as navigable
+	// chapters while the book itself (and Komga clients) still see one book.
+	status, body, _ = e.do(e.admin, "GET", "/api/v1/books/"+bs[0].ID+"/chapters", nil)
+	if status != 200 {
+		t.Fatalf("chapters: %d %s", status, body)
+	}
+	var chapters []struct {
+		Index     int    `json:"index"`
+		Title     string `json:"title"`
+		Path      string `json:"path"`
+		StartPage int    `json:"startPage"`
+		PageCount int    `json:"pageCount"`
+	}
+	checkJSON(t, body, &chapters)
+	if len(chapters) != 2 || chapters[0].Title != "Ch1" || chapters[0].StartPage != 1 || chapters[0].PageCount != 1 ||
+		chapters[1].Title != "Ch2" || chapters[1].StartPage != 2 || chapters[1].PageCount != 1 {
+		t.Fatalf("unexpected chapters of 另一部: %+v", chapters)
+	}
+	// v01.cbz has nested folders: still one 4-page book, but its folders are
+	// exposed as navigable chapters through Nook's extension endpoint.
+	var mainSeries seriesT
+	for _, s := range all {
+		if s.Name == "测试漫画" {
+			mainSeries = s
+		}
+	}
+	ms := getBooks(e, e.admin, mainSeries.ID)
+	if len(ms) != 4 {
+		t.Fatalf("测试漫画 books=%d want 4: %+v", len(ms), ms)
+	}
+	status, body, _ = e.do(e.admin, "GET", "/api/v1/books/"+ms[0].ID+"/chapters", nil)
+	if status != 200 {
+		t.Fatalf("chapters of v01: %d %s", status, body)
+	}
+	var v01Chapters []struct {
+		Title     string `json:"title"`
+		StartPage int    `json:"startPage"`
+		PageCount int    `json:"pageCount"`
+	}
+	checkJSON(t, body, &v01Chapters)
+	if len(v01Chapters) != 3 || v01Chapters[0].Title != "第1话" || v01Chapters[0].StartPage != 1 || v01Chapters[0].PageCount != 2 ||
+		v01Chapters[1].Title != "第2话" || v01Chapters[1].StartPage != 3 || v01Chapters[2].Title != "第3话" || v01Chapters[2].StartPage != 4 {
+		t.Fatalf("unexpected chapters of v01: %+v", v01Chapters)
+	}
+	// A book whose images all live at the archive root has no internal chapters.
+	status, body, _ = e.do(e.admin, "GET", "/api/v1/books/"+ms[1].ID+"/chapters", nil)
+	if status != 200 {
+		t.Fatalf("chapters of v02: %d %s", status, body)
+	}
+	var noChapters []struct {
+		Title string `json:"title"`
+	}
+	checkJSON(t, body, &noChapters)
+	if len(noChapters) != 0 {
+		t.Fatalf("root-only book should have no internal chapters: %+v", noChapters)
+	}
 }

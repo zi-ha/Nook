@@ -174,9 +174,12 @@ func (s *Scanner) scanLibrary(ctx context.Context, lib *model.Library, force boo
 	var todo []int
 	for i, f := range files {
 		prev := prevByArchive[f.rel]
-		// Only the current model's shape is reusable: exactly one root book.
+		// Only the current model's shape is reusable: exactly one root book
+		// whose content hash was produced by the current scanner model (older
+		// rows without internal chapters are re-parsed once).
 		if len(prev) == 1 && prev[0].ChapterPath == "" && prev[0].FileMtime == f.mod &&
-			prev[0].SizeBytes == f.sz && prev[0].PageCount > 0 && !force {
+			prev[0].SizeBytes == f.sz && prev[0].PageCount > 0 && !force &&
+			prev[0].FileHash == bookFileHash(f.rel, f.sz, f.mod) {
 			b := reuseBook(prev[0])
 			results[i] = &b
 			continue
@@ -317,6 +320,14 @@ func quickHash(parts ...string) string {
 	return hex.EncodeToString(h[:])
 }
 
+// scanModelVersion is mixed into the file hash so rows produced by an older
+// scanner model (before internal chapters existed) are re-parsed once.
+const scanModelVersion = "book-v2-chapters"
+
+func bookFileHash(rel string, size, mod int64) string {
+	return quickHash(rel, fmt.Sprint(size), fmt.Sprint(mod), scanModelVersion)
+}
+
 // reuseBook converts an already-indexed book into a scan candidate without reopening the archive.
 func reuseBook(b *model.Book) model.ScannedBook {
 	return model.ScannedBook{
@@ -342,6 +353,7 @@ func reuseBook(b *model.Book) model.ScannedBook {
 		Authors:     b.Authors,
 		AgeRating:   b.AgeRating,
 		Pages:       nil, // keep existing pages
+		Chapters:    b.Chapters,
 		ArchiveRel:  b.ArchivePath,
 	}
 }
@@ -401,6 +413,7 @@ func scanArchive(libraryID, rel, abs string, mod, sz int64) (*model.ScannedBook,
 		return nil, ""
 	}
 	sort.SliceStable(pages, func(i, j int) bool { return archive.NaturalLess(pages[i].EntryName, pages[j].EntryName) })
+	pages, chapters := groupIntoChapters(pages)
 
 	var ci *comicinfo.Info
 	if infoName := findComicInfo(entries); infoName != "" {
@@ -453,7 +466,7 @@ func scanArchive(libraryID, rel, abs string, mod, sz int64) (*model.ScannedBook,
 		SizeBytes:   sz,
 		MediaType:   archiveMediaType(rel),
 		FileMtime:   mod,
-		FileHash:    quickHash(rel, fmt.Sprint(sz), fmt.Sprint(mod)),
+		FileHash:    bookFileHash(rel, sz, mod),
 		Summary:     summary,
 		Publisher:   publisher,
 		Language:    language,
@@ -462,8 +475,98 @@ func scanArchive(libraryID, rel, abs string, mod, sz int64) (*model.ScannedBook,
 		Authors:     authors,
 		MangaDir:    mangaDir,
 		Pages:       pages,
+		Chapters:    chapters,
 		ArchiveRel:  rel,
 	}, ""
+}
+
+// groupIntoChapters keeps every archive as ONE book while recording the
+// archive's internal folders as navigable chapters. Pages directly inside a
+// folder belong to that folder's chapter; loose root-level images form a
+// leading "卷首" chapter. Chapters are ordered naturally; a single wrapper
+// folder containing several chapter folders is transparent in display titles.
+// When the archive has no usable folder split (all pages in one place) the
+// page list is returned unchanged with no chapters.
+func groupIntoChapters(pages []model.ScannedPage) ([]model.ScannedPage, []model.Chapter) {
+	groups := make(map[string][]model.ScannedPage)
+	var keys []string
+	for _, pg := range pages {
+		dir := archive.EntryDir(pg.EntryName)
+		if _, ok := groups[dir]; !ok {
+			keys = append(keys, dir)
+		}
+		groups[dir] = append(groups[dir], pg)
+	}
+	if len(keys) < 2 {
+		return pages, []model.Chapter{}
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i] == "" {
+			return keys[j] != ""
+		}
+		if keys[j] == "" {
+			return false
+		}
+		return archive.NaturalLess(keys[i], keys[j])
+	})
+
+	// Strip a shared wrapper folder (e.g. "作品名/第1话", "作品名/第2话")
+	// from display titles only; stored paths keep the full directory.
+	wrapper := ""
+	allUnderWrapper := true
+	wrapperCount := 0
+	for _, k := range keys {
+		if k == "" {
+			continue
+		}
+		top := k
+		if i := strings.IndexByte(k, '/'); i >= 0 {
+			top = k[:i]
+		}
+		if wrapperCount == 0 {
+			wrapper = top
+		} else if wrapper != top {
+			allUnderWrapper = false
+		}
+		wrapperCount++
+	}
+	if wrapperCount == 0 || !allUnderWrapper {
+		wrapper = ""
+	} else {
+		for _, k := range keys {
+			if k == "" {
+				continue
+			}
+			if k == wrapper {
+				wrapper = ""
+				break
+			}
+		}
+	}
+
+	out := make([]model.ScannedPage, 0, len(pages))
+	chapters := make([]model.Chapter, 0, len(keys))
+	for i, k := range keys {
+		ps := groups[k]
+		title := "卷首"
+		if k != "" {
+			display := k
+			if wrapper != "" && strings.HasPrefix(k, wrapper+"/") {
+				display = strings.TrimPrefix(k, wrapper+"/")
+			}
+			title = strings.ReplaceAll(display, "/", " / ")
+		}
+		start := len(out) + 1
+		out = append(out, ps...)
+		chapters = append(chapters, model.Chapter{
+			Index:     i,
+			Title:     title,
+			Path:      k,
+			StartPage: start,
+			PageCount: len(ps),
+		})
+	}
+	return out, chapters
 }
 
 func imageDimensions(a archive.Archive, name, mediaType string) (int, int) {

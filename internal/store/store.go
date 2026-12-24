@@ -135,6 +135,7 @@ CREATE TABLE IF NOT EXISTS books (
   authors TEXT NOT NULL DEFAULT '[]',
   age_rating INTEGER,
   metadata_locks TEXT NOT NULL DEFAULT '{}',
+  chapters TEXT NOT NULL DEFAULT '[]',
   deleted INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
@@ -217,6 +218,7 @@ func (s *Store) migrate() error {
 		{"books", "authors", "TEXT NOT NULL DEFAULT '[]'"},
 		{"books", "age_rating", "INTEGER"},
 		{"books", "metadata_locks", "TEXT NOT NULL DEFAULT '{}'"},
+		{"books", "chapters", "TEXT NOT NULL DEFAULT '[]'"},
 	}
 	for _, c := range columns {
 		exists, err := s.hasColumn(c.table, c.name)
@@ -294,6 +296,35 @@ func decodeAuthors(s string) []model.Author {
 	}
 	if out == nil {
 		return []model.Author{}
+	}
+	return out
+}
+
+func nonNilChapters(v []model.Chapter) []model.Chapter {
+	if v == nil {
+		return []model.Chapter{}
+	}
+	return v
+}
+
+func encodeChapters(v []model.Chapter) string {
+	if len(v) == 0 {
+		return "[]"
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
+}
+
+func decodeChapters(s string) []model.Chapter {
+	var out []model.Chapter
+	if strings.TrimSpace(s) == "" || json.Unmarshal([]byte(s), &out) != nil {
+		return []model.Chapter{}
+	}
+	if out == nil {
+		return []model.Chapter{}
 	}
 	return out
 }
@@ -762,22 +793,23 @@ func (s *Store) ListSeries(libraryID string) ([]*model.Series, error) {
 
 const bookCols = `b.id, b.series_id, b.library_id, b.scan_key, b.archive_path, b.archive_name, b.chapter_path,
 	b.name, b.title, b.number_text, b.number_sort, b.page_count, b.size_bytes, b.media_type, b.file_mtime, b.file_hash,
-	b.summary, b.publisher, b.language, b.release_date, b.tags, b.authors, b.age_rating, b.metadata_locks,
+	b.summary, b.publisher, b.language, b.release_date, b.tags, b.authors, b.age_rating, b.metadata_locks, b.chapters,
 	b.deleted, b.created_at, b.updated_at, COALESCE(s.name,'')`
 
 func scanBook(sc interface{ Scan(...any) error }) (*model.Book, error) {
 	var b model.Book
-	var tags, authors, locks string
+	var tags, authors, locks, chapters string
 	var age sql.NullInt64
 	var deleted int
 	if err := sc.Scan(&b.ID, &b.SeriesID, &b.LibraryID, &b.ScanKey, &b.ArchivePath, &b.ArchiveName, &b.ChapterPath,
 		&b.Name, &b.Title, &b.NumberText, &b.NumberSort, &b.PageCount, &b.SizeBytes, &b.MediaType, &b.FileMtime, &b.FileHash,
-		&b.Summary, &b.Publisher, &b.Language, &b.ReleaseDate, &tags, &authors, &age, &locks,
+		&b.Summary, &b.Publisher, &b.Language, &b.ReleaseDate, &tags, &authors, &age, &locks, &chapters,
 		&deleted, &b.CreatedAt, &b.UpdatedAt, &b.SeriesTitle); err != nil {
 		return nil, err
 	}
 	b.Tags = decodeStrings(tags)
 	b.Authors = decodeAuthors(authors)
+	b.Chapters = decodeChapters(chapters)
 	b.AgeRating = intPtrFromNull(age)
 	b.Locks = decodeLocks(locks)
 	b.Deleted = deleted != 0
@@ -1180,6 +1212,7 @@ func mergeBookScan(prev *model.Book, sb model.ScannedBook) *model.Book {
 			PageCount: sb.PageCount, SizeBytes: sb.SizeBytes, MediaType: sb.MediaType, FileMtime: sb.FileMtime, FileHash: sb.FileHash,
 			Summary: sb.Summary, Publisher: sb.Publisher, Language: sb.Language, ReleaseDate: sb.ReleaseDate,
 			Tags: nonNilStrings(sb.Tags), Authors: nonNilAuthors(sb.Authors), AgeRating: sb.AgeRating, Locks: map[string]bool{},
+			Chapters: nonNilChapters(sb.Chapters),
 		}
 	}
 	out := *prev
@@ -1192,6 +1225,7 @@ func mergeBookScan(prev *model.Book, sb model.ScannedBook) *model.Book {
 	out.MediaType = sb.MediaType
 	out.FileMtime = sb.FileMtime
 	out.FileHash = sb.FileHash
+	out.Chapters = nonNilChapters(sb.Chapters)
 	out.Deleted = false
 	locks := prev.Locks
 	if locks == nil {
@@ -1304,22 +1338,22 @@ func bookDiff(a, b *model.Book) bool {
 		a.FileHash != b.FileHash || a.ArchivePath != b.ArchivePath || a.ArchiveName != b.ArchiveName || a.ChapterPath != b.ChapterPath ||
 		a.Summary != b.Summary || a.Publisher != b.Publisher || a.Language != b.Language || a.ReleaseDate != b.ReleaseDate ||
 		!reflect.DeepEqual(nonNilStrings(a.Tags), nonNilStrings(b.Tags)) || !reflect.DeepEqual(nonNilAuthors(a.Authors), nonNilAuthors(b.Authors)) ||
-		!equalIntPtr(a.AgeRating, b.AgeRating)
+		!equalIntPtr(a.AgeRating, b.AgeRating) || !reflect.DeepEqual(nonNilChapters(a.Chapters), nonNilChapters(b.Chapters))
 }
 
 func upsertBook(tx *sql.Tx, b *model.Book, createdAt, updatedAt string) error {
-	_, err := tx.Exec(`INSERT INTO books (id,series_id,library_id,scan_key,archive_path,archive_name,chapter_path,name,title,number_text,number_sort,page_count,size_bytes,media_type,file_mtime,file_hash,summary,publisher,language,release_date,tags,authors,age_rating,metadata_locks,deleted,created_at,updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)
+	_, err := tx.Exec(`INSERT INTO books (id,series_id,library_id,scan_key,archive_path,archive_name,chapter_path,name,title,number_text,number_sort,page_count,size_bytes,media_type,file_mtime,file_hash,summary,publisher,language,release_date,tags,authors,age_rating,metadata_locks,chapters,deleted,created_at,updated_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)
 		ON CONFLICT(id) DO UPDATE SET series_id=excluded.series_id, scan_key=excluded.scan_key, archive_path=excluded.archive_path,
 		  archive_name=excluded.archive_name, chapter_path=excluded.chapter_path, name=excluded.name, title=excluded.title,
 		  number_text=excluded.number_text, number_sort=excluded.number_sort, page_count=excluded.page_count,
 		  size_bytes=excluded.size_bytes, media_type=excluded.media_type, file_mtime=excluded.file_mtime, file_hash=excluded.file_hash,
 		  summary=excluded.summary, publisher=excluded.publisher, language=excluded.language, release_date=excluded.release_date,
 		  tags=excluded.tags, authors=excluded.authors, age_rating=excluded.age_rating, metadata_locks=excluded.metadata_locks,
-		  deleted=0, updated_at=excluded.updated_at`,
+		  chapters=excluded.chapters, deleted=0, updated_at=excluded.updated_at`,
 		b.ID, b.SeriesID, b.LibraryID, b.ScanKey, b.ArchivePath, b.ArchiveName, b.ChapterPath, b.Name, b.Title, b.NumberText, b.NumberSort,
 		b.PageCount, b.SizeBytes, b.MediaType, b.FileMtime, b.FileHash, b.Summary, b.Publisher, b.Language, b.ReleaseDate,
-		encodeStrings(nonNilStrings(b.Tags)), encodeAuthors(nonNilAuthors(b.Authors)), intPtrArg(b.AgeRating), encodeLocks(b.Locks),
+		encodeStrings(nonNilStrings(b.Tags)), encodeAuthors(nonNilAuthors(b.Authors)), intPtrArg(b.AgeRating), encodeLocks(b.Locks), encodeChapters(nonNilChapters(b.Chapters)),
 		createdAt, updatedAt)
 	return err
 }

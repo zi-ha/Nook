@@ -88,10 +88,22 @@ type Book struct {
 	Authors     []Author
 	AgeRating   *int
 	Locks       map[string]bool
+	Chapters    []Chapter // navigation chapters derived from folders inside the archive
 	Deleted     bool
 	CreatedAt   string
 	UpdatedAt   string
 	SeriesTitle string
+}
+
+// Chapter describes a navigable section of a book derived from the archive's
+// internal folder layout. The archive stays a single book; chapters only split
+// its page range so readers can jump inside a volume.
+type Chapter struct {
+	Index     int    `json:"index"`
+	Title     string `json:"title"`
+	Path      string `json:"path"`
+	StartPage int    `json:"startPage"` // 1-based inclusive
+	PageCount int    `json:"pageCount"`
 }
 
 type Page struct {
@@ -170,6 +182,7 @@ type ScannedBook struct {
 	AgeRating   *int
 	MangaDir    string        // reading direction hint from ComicInfo
 	Pages       []ScannedPage // nil means "unchanged, keep existing pages"
+	Chapters    []Chapter     // nil means "unchanged, keep existing chapters"
 	Multi       bool          // chapter came from a multi-chapter archive
 	ArchiveRel  string
 	ChapterIdx  int

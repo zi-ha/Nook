@@ -1717,15 +1717,17 @@
     teardownReader();
     document.body.classList.add('reader-open');
     readerRoot.innerHTML = `<div class="reader"><div class="loading-block" style="margin:auto;color:#cfc3b2"><span class="spinner light"></span><span style="color:#cfc3b2">正在打开章节…</span></div></div>`;
-    let book, books, pages;
+    let book, books, pages, chapters;
     try {
       book = await api(`/api/v1/books/${enc(bookId)}`);
-      const [bp, pg] = await Promise.all([
+      const [bp, pg, ch] = await Promise.all([
         api(`/api/v1/series/${enc(book.seriesId)}/books?unpaged=true&deleted=false&media_status=READY`),
         api(`/api/v1/books/${enc(bookId)}/pages`),
+        api(`/api/v1/books/${enc(bookId)}/chapters`).catch(() => []),
       ]);
       books = bp.content || [];
       pages = pg || [];
+      chapters = Array.isArray(ch) ? ch : [];
     } catch (e) {
       if (seq !== routeSeq) return;
       readerRoot.innerHTML = `<div class="reader"><div style="margin:auto;text-align:center;padding:28px;max-width:420px">
@@ -1750,7 +1752,7 @@
 
     const chapterTitle = (book.metadata && book.metadata.title) || book.name;
     const r = {
-      seq, book, books, pages, current: initial, mode: prefs.mode, rtl: !!prefs.rtl, width: WIDTH_MAP[prefs.width] ? prefs.width : 'normal',
+      seq, book, books, pages, chapters, current: initial, mode: prefs.mode, rtl: !!prefs.rtl, width: WIDTH_MAP[prefs.width] ? prefs.width : 'normal',
       dirty: false, saving: false, pendingFlush: false, saveTimer: null, prevBook, nextBook, chapterTitle, chromeHidden: false,
     };
     reader = r;
@@ -1770,7 +1772,7 @@
         </div>
       </div>`;
 
-    const chapterItems = books.map((b, i) => {
+    const volumeItems = books.map((b, i) => {
       const active = b.id === book.id;
       const done = b.readProgress && b.readProgress.completed;
       const prog = b.readProgress && !b.readProgress.completed;
@@ -1780,12 +1782,18 @@
         <span class="rc-state">${active ? '当前' : done ? '已读' : prog ? '在读' : ''}</span>
       </a>`;
     }).join('');
+    const insideChapterItems = chapters.length > 1 ? chapters.map((c, i) => `
+      <button type="button" class="rc-item rc-chapter-item" data-ch-index="${c.index ?? i}" data-start-page="${c.startPage}" data-pages="${c.pageCount}">
+        <span class="rc-no">${String(i + 1).padStart(2, '0')}</span>
+        <span class="rc-title">${esc(c.title)}</span>
+        <span class="rc-state">${c.pageCount} 页</span>
+      </button>`).join('') : '';
 
     readerRoot.innerHTML = `
       <div class="reader" id="readerEl">
         <header class="reader-bar">
           <button class="icon-btn" id="readerBack" aria-label="返回">${icon('arrowLeft', 21)}</button>
-          <div class="reader-title"><strong>${esc(book.seriesTitle)}</strong><span>${esc(chapterTitle)}</span></div>
+          <div class="reader-title"><strong>${esc(book.seriesTitle)}</strong><span id="readerSubTitle">${esc(chapterTitle)}</span></div>
           <div class="right">
             <span class="sync-state" id="syncState" title="阅读进度会自动同步到账号"><span class="dot"></span>已同步</span>
             <button class="icon-btn" id="readerChaptersBtn" aria-label="章节目录" title="章节目录">${icon('list', 21)}</button>
@@ -1815,8 +1823,12 @@
           <div class="group"><p class="tip">轻点屏幕中间可隐藏/显示工具栏。进度会在翻页后自动同步，手机与网页共享阅读位置。</p></div>
         </aside>
         <aside class="reader-chapters" id="readerChapters" aria-label="章节目录">
-          <div class="rc-head"><strong>章节目录</strong><button class="icon-btn" id="rcCloseBtn" aria-label="关闭目录" style="color:#f3ecdf">${icon('x', 20)}</button></div>
-          <div class="rc-list">${chapterItems}</div>
+          <div class="rc-head"><strong>目录</strong><button class="icon-btn" id="rcCloseBtn" aria-label="关闭目录" style="color:#f3ecdf">${icon('x', 20)}</button></div>
+          <div class="rc-scroll">
+            ${insideChapterItems ? `<div class="rc-section-label">本卷章节</div><div class="rc-list">${insideChapterItems}</div>` : ''}
+            <div class="rc-section-label">系列卷目</div>
+            <div class="rc-list">${volumeItems}</div>
+          </div>
         </aside>
         <div class="reader-hint" id="readerHint"></div>
       </div>`;
@@ -1842,6 +1854,26 @@
     }
     r.setSync = setSync;
 
+    function chapterAt(page) {
+      if (!r.chapters || r.chapters.length < 2) return null;
+      for (const c of r.chapters) {
+        if (page >= c.startPage && page < c.startPage + c.pageCount) return c;
+      }
+      return r.chapters[r.chapters.length - 1] || null;
+    }
+
+    function updateChapterUI() {
+      const c = chapterAt(r.current);
+      const sub = $('#readerSubTitle', el.root);
+      if (sub) sub.textContent = c ? `${chapterTitle} · ${c.title}` : chapterTitle;
+      $$('.rc-chapter-item', el.chapters).forEach((btn, i) => {
+        const on = !!c && Number(btn.dataset.chIndex) === (c.index ?? i);
+        btn.classList.toggle('active', on);
+        const st = $('.rc-state', btn);
+        if (st) st.textContent = on ? '当前' : `${btn.dataset.pages} 页`;
+      });
+    }
+
     function updateProgressUI() {
       const total = pages.length;
       el.pageLabel.textContent = `${r.current} / ${total}`;
@@ -1850,6 +1882,7 @@
       el.nextBtn.disabled = r.current >= total;
       el.prevBtn.style.opacity = r.current <= 1 ? '.3' : '';
       el.nextBtn.style.opacity = r.current >= total ? '.3' : '';
+      updateChapterUI();
     }
 
     function scheduleSave(delay = 650) {
@@ -2062,8 +2095,18 @@
       goPage(r.current + (goNext ? 1 : -1));
     }, { passive: true });
 
-    // Chapter drawer: current item click just closes.
-    $$('.rc-item', el.chapters).forEach((a) => {
+    // Chapter drawer: clicking a chapter inside the current volume jumps to
+    // its first page; clicking the current volume just closes the drawer.
+    $$('.rc-chapter-item', el.chapters).forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const start = clamp(Number(btn.dataset.startPage) || 1, 1, pages.length);
+        goPage(start);
+        closePanels();
+      });
+    });
+    $$('.rc-item:not(.rc-chapter-item)', el.chapters).forEach((a) => {
       a.addEventListener('click', (e) => {
         if (a.classList.contains('active')) { e.preventDefault(); closePanels(); }
       });

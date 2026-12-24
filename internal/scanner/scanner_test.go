@@ -9,9 +9,11 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"sort"
 	"testing"
 	"time"
 
+	"nook/internal/archive"
 	"nook/internal/model"
 	"nook/internal/store"
 )
@@ -142,6 +144,23 @@ func TestArchiveIsSingleBook(t *testing.T) {
 	if pages[0].Width != 32 || pages[0].Height != 48 {
 		t.Errorf("dimensions not read: %+v", pages[0])
 	}
+	// The archive stays one book but exposes its folders as navigable chapters.
+	wantChapters := []model.Chapter{
+		{Index: 0, Title: "Ch1", Path: "Ch1", StartPage: 1, PageCount: 2},
+		{Index: 1, Title: "Ch2", Path: "Ch2", StartPage: 3, PageCount: 1},
+		{Index: 2, Title: "Ch10", Path: "Ch10", StartPage: 4, PageCount: 1},
+	}
+	if len(onePiece[1].Chapters) != len(wantChapters) {
+		t.Fatalf("合集 chapters=%+v want %+v", onePiece[1].Chapters, wantChapters)
+	}
+	for i, want := range wantChapters {
+		if onePiece[1].Chapters[i] != want {
+			t.Errorf("chapter[%d]=%+v want %+v", i, onePiece[1].Chapters[i], want)
+		}
+	}
+	if len(onePiece[0].Chapters) != 0 {
+		t.Errorf("root-only archive should have no internal chapters: %+v", onePiece[0].Chapters)
+	}
 
 	seriesList, err := st.ListSeries(lib.ID)
 	if err != nil {
@@ -221,5 +240,52 @@ func TestArchiveIsSingleBook(t *testing.T) {
 	}
 	if res4.Removed != 1 {
 		t.Errorf("removed=%d want 1", res4.Removed)
+	}
+}
+
+// TestGroupIntoChapters covers the folder-to-chapter mapping used for in-book
+// navigation while keeping one archive = one book.
+func TestGroupIntoChapters(t *testing.T) {
+	mk := func(names ...string) []model.ScannedPage {
+		out := make([]model.ScannedPage, 0, len(names))
+		for _, n := range names {
+			out = append(out, model.ScannedPage{EntryName: n, FileName: pathBase(n), MediaType: "image/jpeg"})
+		}
+		sort.SliceStable(out, func(i, j int) bool { return archive.NaturalLess(out[i].EntryName, out[j].EntryName) })
+		return out
+	}
+
+	// Shared wrapper folder is stripped from chapter titles; root image = 卷首.
+	pages, chapters := groupIntoChapters(mk(
+		"封面.jpg", "作品/第1话/001.jpg", "作品/第1话/002.jpg", "作品/第2话/001.jpg",
+	))
+	wantTitles := []string{"卷首", "第1话", "第2话"}
+	wantStarts := []int{1, 2, 4}
+	wantCounts := []int{1, 2, 1}
+	if len(chapters) != len(wantTitles) {
+		t.Fatalf("chapters=%+v want %v", chapters, wantTitles)
+	}
+	for i, c := range chapters {
+		if c.Title != wantTitles[i] || c.StartPage != wantStarts[i] || c.PageCount != wantCounts[i] {
+			t.Errorf("chapter[%d]=%+v want title=%q start=%d pages=%d", i, c, wantTitles[i], wantStarts[i], wantCounts[i])
+		}
+	}
+	wantOrder := []string{"封面.jpg", "作品/第1话/001.jpg", "作品/第1话/002.jpg", "作品/第2话/001.jpg"}
+	for i, p := range pages {
+		if p.EntryName != wantOrder[i] {
+			t.Errorf("page[%d]=%q want %q", i, p.EntryName, wantOrder[i])
+		}
+	}
+
+	// A single wrapper containing every image is still one plain book.
+	pages, chapters = groupIntoChapters(mk("作品/001.jpg", "作品/002.jpg"))
+	if len(chapters) != 0 || len(pages) != 2 || pages[0].EntryName != "作品/001.jpg" {
+		t.Errorf("single wrapper should have no chapters: pages=%+v chapters=%+v", pages, chapters)
+	}
+
+	// Nested parts keep their full relative folder path as title.
+	_, chapters = groupIntoChapters(mk("第3话/上/001.jpg", "第3话/下/001.jpg", "第4话/001.jpg"))
+	if len(chapters) != 3 || chapters[0].Title != "第3话 / 上" || chapters[1].Title != "第3话 / 下" || chapters[2].Title != "第4话" {
+		t.Errorf("nested chapter titles wrong: %+v", chapters)
 	}
 }

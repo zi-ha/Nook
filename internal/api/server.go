@@ -233,6 +233,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/books/{id}/next", s.handleNextBook)
 	mux.HandleFunc("GET /api/v1/books/{id}/thumbnail", s.handleBookThumbnail)
 	mux.HandleFunc("GET /api/v1/books/{id}/thumbnails", s.handleBookThumbnails)
+	mux.HandleFunc("GET /api/v1/books/{id}/chapters", s.handleBookChapters)
 	mux.HandleFunc("GET /api/v1/books/{id}/pages", s.handleBookPages)
 	mux.HandleFunc("GET /api/v1/books/{id}/pages/{pageNumber}", s.handleBookPage)
 	mux.HandleFunc("GET /api/v1/books/{id}/pages/{pageNumber}/thumbnail", s.handleBookPage)

@@ -563,8 +563,12 @@ body.reader-open #app { display: none; }
 .reader-chapters.open { transform: none; }
 .reader-chapters .rc-head { display: flex; align-items: center; justify-content: space-between; padding: 14px 16px; border-bottom: 1px solid rgba(255, 255, 255, .08); }
 .reader-chapters .rc-head strong { font-family: var(--font-serif); font-size: 18px; }
-.reader-chapters .rc-list { flex: 1; overflow-y: auto; padding: 8px; }
+.reader-chapters .rc-scroll { flex: 1; overflow-y: auto; padding: 8px; }
+.reader-chapters .rc-list { padding: 0; }
+.reader-chapters .rc-section-label { font-size: 10.5px; font-weight: 700; letter-spacing: .1em; color: #8f8373; padding: 10px 10px 4px; }
+.reader-chapters .rc-section-label:first-child { padding-top: 2px; }
 .rc-item { display: flex; align-items: center; gap: 10px; padding: 10px 10px; border-radius: 10px; color: #d9cebf; font-size: 13.5px; }
+button.rc-item { width: 100%; border: 0; background: transparent; text-align: left; font-family: inherit; cursor: pointer; }
 .rc-item:hover { background: rgba(255, 255, 255, .07); color: #fff; }
 .rc-item.active { background: rgba(234, 88, 12, .2); color: #ffedd5; }
 .rc-item .rc-no { width: 28px; height: 24px; display: grid; place-items: center; border-radius: 6px; background: rgba(255, 255, 255, .08); font-size: 11.5px; font-weight: 700; flex: none; }
