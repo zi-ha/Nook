@@ -175,23 +175,27 @@ func (s *Server) handleLatestSeries(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, paginate(items, page, size, unpaged))
 }
 
+// loadSeriesView loads only the requested series, its live books and the
+// user's progress for those books. The old version loaded every series, every
+// book and every progress row in the whole database just to open one series.
 func (s *Server) loadSeriesView(userID, seriesID string) (*model.SeriesView, []*model.Book, map[string]*model.Progress, error) {
-	views, books, progress, err := s.loadSeriesViews(userID)
+	series, err := s.store.GetSeries(seriesID)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	for _, sv := range views {
-		if sv.ID == seriesID {
-			var sb []*model.Book
-			for _, b := range books {
-				if b.SeriesID == seriesID {
-					sb = append(sb, b)
-				}
-			}
-			return sv, sb, progress, nil
-		}
+	books, err := s.store.ListBooks("", seriesID, "", boolPtr(false))
+	if err != nil {
+		return nil, nil, nil, err
 	}
-	return nil, nil, nil, store.ErrNotFound
+	progress, err := s.store.ListProgressBySeries(userID, seriesID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	views := seriesViews([]*model.Series{series}, books, progress)
+	if len(views) == 0 {
+		return nil, nil, nil, store.ErrNotFound
+	}
+	return views[0], books, progress, nil
 }
 
 func (s *Server) handleGetSeries(w http.ResponseWriter, r *http.Request) {

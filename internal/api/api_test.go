@@ -105,17 +105,18 @@ func setup(t *testing.T) *testEnv {
 	red := pngData(40, 60, color.RGBA{220, 40, 40, 255})
 	blue := pngData(40, 60, color.RGBA{40, 40, 220, 255})
 	green := pngData(40, 60, color.RGBA{40, 200, 80, 255})
-	// Series 1: multi-chapter archive + a oneshot archive in the same folder.
+	// Series 1: four archives in one folder; each archive is one book, even
+	// when its pages live in nested folders.
 	zipFile(t, filepath.Join(comics, "测试漫画", "v01.cbz"), map[string][]byte{
 		"第1话/001.png": red,
 		"第1话/002.png": blue,
 		"第2话/001.png": green,
 		"第3话/001.png": red,
 	})
-	zipFile(t, filepath.Join(comics, "测试漫画", "短篇.cbz"), map[string][]byte{
-		"001.png": blue,
-	})
-	// Series 2: root-level archive split into chapters.
+	zipFile(t, filepath.Join(comics, "测试漫画", "v02.cbz"), map[string][]byte{"001.png": blue})
+	zipFile(t, filepath.Join(comics, "测试漫画", "v03.cbz"), map[string][]byte{"001.png": green})
+	zipFile(t, filepath.Join(comics, "测试漫画", "v04.cbz"), map[string][]byte{"001.png": red})
+	// Series 2: root-level archive with nested image folders = one book.
 	zipFile(t, filepath.Join(comics, "另一部.cbz"), map[string][]byte{
 		"Ch1/001.png": red,
 		"Ch2/001.png": blue,
@@ -150,8 +151,8 @@ func setup(t *testing.T) *testEnv {
 		Books  int `json:"books"`
 	}
 	checkJSON(t, body, &scanRes)
-	if scanRes.Series != 2 || scanRes.Books != 6 {
-		t.Fatalf("scan result = %+v, want 2 series / 6 books", scanRes)
+	if scanRes.Series != 2 || scanRes.Books != 5 {
+		t.Fatalf("scan result = %+v, want 2 series / 5 books", scanRes)
 	}
 	return env
 }
@@ -360,28 +361,28 @@ func TestKomgaProtocolFlow(t *testing.T) {
 		t.Fatalf("no series should be READ yet: %s", body)
 	}
 
-	// --- books in a series: nested folders became chapters ---
+	// --- books in a series: one archive = one book ---
 	books := getBooks(e, e.admin, main.ID)
 	if len(books) != 4 {
-		t.Fatalf("want 4 chapters, got %d: %+v", len(books), books)
+		t.Fatalf("want 4 books, got %d: %+v", len(books), books)
 	}
-	wantTitles := []string{"第1话", "第2话", "第3话", "短篇"}
+	wantTitles := []string{"v01", "v02", "v03", "v04"}
 	for i, b := range books {
-		if b.Metadata.Title != wantTitles[i] {
-			t.Errorf("chapter[%d] title=%q want %q", i, b.Metadata.Title, wantTitles[i])
+		if b.Metadata.Title != wantTitles[i] || b.Name != wantTitles[i] {
+			t.Errorf("book[%d] title=%q name=%q want %q", i, b.Metadata.Title, b.Name, wantTitles[i])
 		}
 		if b.Metadata.NumberSort != float64(i+1) || b.Metadata.Number != strings.TrimSpace(string(rune('0'+i+1))) {
-			t.Errorf("chapter[%d] numbering: number=%q numberSort=%v", i, b.Metadata.Number, b.Metadata.NumberSort)
+			t.Errorf("book[%d] numbering: number=%q numberSort=%v", i, b.Metadata.Number, b.Metadata.NumberSort)
 		}
 		if b.Media.PagesCount <= 0 || b.Media.Status != "READY" || b.Media.MediaType != "application/zip" {
-			t.Errorf("chapter[%d] media wrong: %+v", i, b.Media)
+			t.Errorf("book[%d] media wrong: %+v", i, b.Media)
 		}
 		if b.ReadProgress != nil {
 			t.Errorf("fresh book should have nil readProgress")
 		}
 	}
-	if books[0].Media.PagesCount != 2 || books[1].Name != "v01 - 第2话" || books[3].Name != "短篇" {
-		t.Errorf("unexpected chapter details: %+v / %+v", books[0], books[3])
+	if books[0].Media.PagesCount != 4 || books[3].Name != "v04" {
+		t.Errorf("unexpected book details: %+v / %+v", books[0], books[3])
 	}
 
 	// --- pages ---
@@ -398,7 +399,7 @@ func TestKomgaProtocolFlow(t *testing.T) {
 		Height    *int   `json:"height"`
 	}
 	checkJSON(t, body, &pages)
-	if len(pages) != 2 || pages[0].Number != 1 || pages[0].FileName != "001.png" || pages[0].MediaType != "image/png" || pages[0].Width == nil || *pages[0].Width != 40 {
+	if len(pages) != 4 || pages[0].Number != 1 || pages[0].FileName != "001.png" || pages[0].MediaType != "image/png" || pages[0].Width == nil || *pages[0].Width != 40 {
 		t.Fatalf("unexpected pages DTO: %+v", pages)
 	}
 	status, page1, hdr := e.do(e.admin, "GET", "/api/v1/books/"+b1.ID+"/pages/1", nil)
@@ -410,7 +411,7 @@ func TestKomgaProtocolFlow(t *testing.T) {
 	if status != 200 || !bytes.Equal(page0, page1) {
 		t.Fatalf("zero_based page mismatch: %d len=%d", status, len(page0))
 	}
-	status, _, _ = e.do(e.admin, "GET", "/api/v1/books/"+b1.ID+"/pages/3", nil)
+	status, _, _ = e.do(e.admin, "GET", "/api/v1/books/"+b1.ID+"/pages/5", nil)
 	if status != 400 {
 		t.Fatalf("out-of-range page should be 400, got %d", status)
 	}
@@ -719,7 +720,7 @@ func TestKomgaProtocolFlow(t *testing.T) {
 		t.Fatalf("OPDS series: %d %s", status, body)
 	}
 	status, body, _ = e.do(e.admin, "GET", "/opds/v1.2/series/"+main.ID, nil)
-	if status != 200 || !strings.Contains(string(body), "/opds/v1.2/books/"+b1.ID+`/pages/{pageNumber}`) || !strings.Contains(string(body), `pse:count="2"`) {
+	if status != 200 || !strings.Contains(string(body), "/opds/v1.2/books/"+b1.ID+`/pages/{pageNumber}`) || !strings.Contains(string(body), `pse:count="4"`) {
 		t.Fatalf("OPDS series books: %d %s", status, body)
 	}
 	status, pageData, hdr := e.do(e.admin, "GET", "/opds/v1.2/books/"+b1.ID+"/pages/1", nil)
@@ -756,8 +757,9 @@ func mustReq(t *testing.T, e *testEnv, client *http.Client, method, path string)
 	return string(body)
 }
 
-// TestChapterSplittingDetails verifies the exact chapter count of the root-level archive and deletion semantics.
-func TestChapterSplittingDetails(t *testing.T) {
+// TestArchiveSingleBookModel verifies nested image folders stay inside one
+// book (sorted naturally as pages) instead of becoming virtual chapters.
+func TestArchiveSingleBookModel(t *testing.T) {
 	e := setup(t)
 	all := getSeries(e, e.admin)
 	var other seriesT
@@ -766,11 +768,24 @@ func TestChapterSplittingDetails(t *testing.T) {
 			other = s
 		}
 	}
-	if other.ID == "" || other.BooksCount != 2 {
-		t.Fatalf("另一部: %+v", other)
+	if other.ID == "" || other.BooksCount != 1 {
+		t.Fatalf("另一部 should have exactly one book: %+v", other)
 	}
 	bs := getBooks(e, e.admin, other.ID)
-	if len(bs) != 2 || bs[0].Metadata.Title != "Ch1" || bs[1].Metadata.Title != "Ch2" {
-		t.Fatalf("unexpected chapters: %+v", bs)
+	if len(bs) != 1 || bs[0].Name != "另一部" || bs[0].Metadata.Title != "另一部" || bs[0].Media.PagesCount != 2 {
+		t.Fatalf("unexpected book: %+v", bs)
+	}
+	status, body, _ := e.do(e.admin, "GET", "/api/v1/books/"+bs[0].ID+"/pages", nil)
+	if status != 200 {
+		t.Fatalf("pages: %d %s", status, body)
+	}
+	var pages []struct {
+		Number    int    `json:"number"`
+		FileName  string `json:"fileName"`
+		MediaType string `json:"mediaType"`
+	}
+	checkJSON(t, body, &pages)
+	if len(pages) != 2 || pages[0].Number != 1 || pages[0].FileName != "001.png" || pages[1].Number != 2 {
+		t.Fatalf("pages of nested archive should belong to the same book in order: %+v", pages)
 	}
 }

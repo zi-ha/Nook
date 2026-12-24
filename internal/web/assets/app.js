@@ -81,6 +81,15 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Cover size (per-user browser preference, not an admin setting)
+  // ---------------------------------------------------------------------------
+  const COVER_SIZE_KEY = 'nook_cover_size';
+  const COVER_SIZE_DEFAULT = 162;
+  const COVER_SIZE_MIN = 110;
+  const COVER_SIZE_MAX = 280;
+  const clampCoverSize = (v) => clamp(Math.round(Number(v) || COVER_SIZE_DEFAULT), COVER_SIZE_MIN, COVER_SIZE_MAX);
+
+  // ---------------------------------------------------------------------------
   // State
   // ---------------------------------------------------------------------------
   const state = {
@@ -90,10 +99,23 @@
     seriesTotal: 0,
     filter: { status: 'ALL', sort: 'title' },
     adminTab: 'libraries',
+    coverSize: (() => { try { return clampCoverSize(localStorage.getItem(COVER_SIZE_KEY)); } catch (e) { return COVER_SIZE_DEFAULT; } })(),
     currentHash: '',
     lastNonReaderHash: '#/',
     scrollMap: new Map(),
   };
+
+  function applyCoverSize(value, persist = true) {
+    const size = clampCoverSize(value);
+    state.coverSize = size;
+    document.documentElement.style.setProperty('--cover-min', size + 'px');
+    if (persist) { try { localStorage.setItem(COVER_SIZE_KEY, String(size)); } catch (e) { /* ignore */ } }
+    const label = $('#coverSizeLabel');
+    if (label) label.textContent = size + 'px';
+    const range = $('#coverSizeRange');
+    if (range && Number(range.value) !== size) range.value = String(size);
+    $$('[data-cover-preset]').forEach((b) => b.classList.toggle('active', Number(b.dataset.coverPreset) === size));
+  }
   let routeSeq = 0;
   let reader = null;
   let modalOpen = false;
@@ -201,10 +223,10 @@
           <div class="login-copy">
             <p class="eyebrow" style="color:#fdba74">KOMGA PROTOCOL · AT HOME</p>
             <h1>把散落的漫画，<br>收进一座<em>随身书架</em>。</h1>
-            <p>压缩包里的子文件夹会自动变成独立章节。手机上的 Komga 阅读器连上来，进度和网页端实时同步。</p>
+            <p>每个漫画压缩包对应一部作品里的一话，文件夹就是系列，和 Komga 的模型一致。手机上的 Komga 阅读器连上来，进度和网页端同步。</p>
             <ul class="login-features">
               <li>${icon('check', 18)}<span>原生兼容 Komga REST 协议与 OPDS，Mihon / Panels 等阅读器可直接连接</span></li>
-              <li>${icon('check', 18)}<span>CBZ / ZIP / CBR 内每个含图片的子文件夹 = 一个可选章节</span></li>
+              <li>${icon('check', 18)}<span>CBZ / ZIP / CBR 一个压缩包 = 一本书，压缩包内的子文件夹只影响页面顺序</span></li>
               <li>${icon('check', 18)}<span>多账号、独立阅读进度、API 密钥与云端同步</span></li>
             </ul>
           </div>
@@ -310,6 +332,19 @@
             </form>
             <div class="topbar-right">
               <button class="btn btn-sm btn-primary topbar-add hidden" id="quickAddBtn">${icon('plus', 16)}<span>添加漫画</span></button>
+              <div class="cover-size-wrap">
+                <button class="icon-btn bordered" id="coverSizeBtn" type="button" title="调整封面显示大小（所有用户可用）" aria-label="调整封面显示大小" aria-expanded="false">${icon('grid', 18)}</button>
+                <div class="cover-size-pop" id="coverSizePop" hidden>
+                  <div class="csp-head"><strong>封面大小</strong><span id="coverSizeLabel">${state.coverSize}px</span></div>
+                  <input type="range" id="coverSizeRange" min="${COVER_SIZE_MIN}" max="${COVER_SIZE_MAX}" step="2" value="${state.coverSize}" aria-label="封面大小">
+                  <div class="csp-presets">
+                    <button type="button" data-cover-preset="128">小</button>
+                    <button type="button" data-cover-preset="162">中</button>
+                    <button type="button" data-cover-preset="220">大</button>
+                  </div>
+                  <p>所有用户都可以调整，仅保存在当前浏览器。</p>
+                </div>
+              </div>
               <span class="role-pill" id="topRole"></span>
             </div>
           </header>
@@ -320,6 +355,16 @@
     $('#menuBtn').addEventListener('click', () => document.body.classList.add('sidebar-open'));
     $('#scrim').addEventListener('click', () => document.body.classList.remove('sidebar-open'));
     $('#quickAddBtn').addEventListener('click', () => openLibraryModal(null));
+    applyCoverSize(state.coverSize, false);
+    const coverBtn = $('#coverSizeBtn'), coverPop = $('#coverSizePop'), coverRange = $('#coverSizeRange');
+    coverBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const open = coverPop.hidden;
+      coverPop.hidden = !open;
+      coverBtn.setAttribute('aria-expanded', String(open));
+    });
+    coverRange.addEventListener('input', () => applyCoverSize(coverRange.value));
+    $$('[data-cover-preset]', coverPop).forEach((b) => b.addEventListener('click', () => applyCoverSize(b.dataset.coverPreset)));
     const searchForm = $('#searchForm');
     const searchInput = $('#searchInput');
     const clearBtn = $('#clearSearch');
@@ -604,7 +649,7 @@
 
     if (allSeries.length === 0 && libs.length === 0) {
       html += emptyState('library' in ICONS ? 'library' : 'folder', '书架还是空的', isAdmin()
-        ? '把 CBZ / ZIP / CBR 漫画放进挂载目录（Docker 默认是 <code>/comics</code>），再创建一个资料库并扫描。压缩包里的子文件夹会自动变成独立章节。'
+        ? '把 CBZ / ZIP / CBR 漫画放进服务器上任意可访问的目录（Docker 里已挂载的 <code>/comics</code> 也可以），然后点「添加资料库」手动选择文件夹并扫描。每个含压缩包的文件夹是一个系列，每个压缩包是一本书。'
         : '管理员还没有创建资料库。添加漫画后，这里就会出现你的书架。',
         isAdmin() ? `<button class="btn btn-primary" id="homeAddLib">${icon('plus', 16)} 添加资料库</button>` : '');
       view.innerHTML = html;
@@ -883,7 +928,7 @@
           <div class="info">
             <strong>${esc(l.name)}</strong>
             <div class="path mono">${esc(l.root || '（仅管理员可见）')}</div>
-            <div class="scanmeta">${l.lastScanAt ? `上次扫描：${relTime(l.lastScanAt)}` : '尚未扫描'} · 支持 CBZ / ZIP / CBR，压缩包内子文件夹会自动识别为章节</div>
+            <div class="scanmeta">${l.lastScanAt ? `上次扫描：${relTime(l.lastScanAt)}` : '尚未扫描'} · 支持 CBZ / ZIP / CBR；每个子文件夹是一个系列，每个压缩包是一本书</div>
           </div>
           <div class="actions">
             <button class="btn btn-sm btn-primary" data-scan-lib="${esc(l.id)}">${icon('refresh', 15)} 扫描</button>
@@ -895,7 +940,7 @@
           </div>
         </div>`).join('');
       body = `
-        <div class="note-box">${icon('info', 19)}<div><strong>如何让压缩包里的子文件夹变成章节？</strong><br>把漫画整理成 <span class="mono">资料库目录 / 系列名 / 任意名称.cbz</span>。如果这个压缩包里有多个子文件夹（例如 <span class="mono">第1话/</span>、<span class="mono">第2话/</span>），每个直接包含图片的文件夹都会成为一个独立章节，手机阅读器可以单独选择并同步进度。Docker 部署时，路径请填写容器内路径，例如 <span class="mono">/comics</span>。</div></div>
+        <div class="note-box">${icon('info', 19)}<div><strong>目录怎么组织？</strong><br>与 Komga 一致：<span class="mono">资料库目录 / 系列名 / 第1话.cbz</span>。每个直接包含压缩包的文件夹是一个系列，每个压缩包是一本书（内部所有图片按完整路径自然排序，子文件夹不会再被拆成单独的书）。Docker 部署时请在「浏览…」里选择容器内目录，例如提前挂载好的 <span class="mono">/comics</span>。</div></div>
         <div class="panel">
           <div class="panel-head">
             <div><h2>资料库</h2><p>${libs.length} 个目录，挂载到哪里就扫描到哪里。</p></div>
@@ -2089,10 +2134,16 @@
   window.addEventListener('pagehide', () => { if (reader) flushBeforeClose(reader); });
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden' && reader) flushBeforeClose(reader); });
 
-  // Global delegated clicks for sidebar account/logout.
+  // Global delegated clicks for sidebar account/logout and cover-size popover.
   document.addEventListener('click', (e) => {
     if (e.target.closest('#accountBtn')) { openAccountModal(); return; }
     if (e.target.closest('#logoutBtn')) { doLogout(); return; }
+    const pop = $('#coverSizePop');
+    if (pop && !pop.hidden && !e.target.closest('.cover-size-wrap')) {
+      pop.hidden = true;
+      const btn = $('#coverSizeBtn');
+      if (btn) btn.setAttribute('aria-expanded', 'false');
+    }
   });
   document.addEventListener('keydown', (e) => {
     if ((e.key === 'Enter' || e.key === ' ') && e.target && e.target.id === 'accountBtn') { e.preventDefault(); openAccountModal(); }
@@ -2110,6 +2161,7 @@
   });
 
   async function boot() {
+    applyCoverSize(state.coverSize, false);
     try {
       state.server = await api('/api/v1/server/info', { auth: false });
       document.title = `${state.server.name || 'Nook'} · 漫画库`;

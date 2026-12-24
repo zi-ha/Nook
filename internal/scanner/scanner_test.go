@@ -52,11 +52,13 @@ func writeZip(t *testing.T, path string, files map[string][]byte) {
 	}
 }
 
-func TestScanNestedChaptersAndRescan(t *testing.T) {
+// TestArchiveIsSingleBook verifies the Komga-like model: one archive is always
+// one book (all nested images sorted naturally inside it), and directories
+// containing archives become series.
+func TestArchiveIsSingleBook(t *testing.T) {
 	root := t.TempDir()
 	libRoot := filepath.Join(root, "comics")
-	storeDir := filepath.Join(root, "data")
-	st, err := store.Open(filepath.Join(storeDir, "test.db"))
+	st, err := store.Open(filepath.Join(root, "data", "test.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,22 +72,20 @@ func TestScanNestedChaptersAndRescan(t *testing.T) {
 	blue := pngBytes(32, 48, color.RGBA{30, 30, 200, 255})
 	green := pngBytes(32, 48, color.RGBA{30, 200, 30, 255})
 
-	// A normal archive in a series folder.
 	writeZip(t, filepath.Join(libRoot, "海贼王", "vol1.cbz"), map[string][]byte{
 		"001.png": red, "002.png": blue,
 	})
-	// An archive whose sub-folders are chapters; junk entries must be ignored.
-	writeZip(t, filepath.Join(libRoot, "海贼王", "合集.cbz"), map[string][]byte{
-		"第1话/001.png":            red,
-		"第1话/002.png":            blue,
-		"第2话/001.png":            green,
-		"第3话/上/001.png":          red,
-		"第3话/下/001.png":          blue,
-		"第10话/001.png":           green,
-		"__MACOSX/第1话/._001.png": red,
-		"第1话/._001.png":          red,
+	// Nested folders are pages of ONE book, not separate books. Junk is ignored.
+	nested := map[string][]byte{
+		"Ch1/001.png":            red,
+		"Ch1/002.png":            blue,
+		"Ch2/001.png":            green,
+		"Ch10/001.png":           red,
+		"__MACOSX/Ch1/._001.png": red,
+		"Ch1/._001.png":          red,
 		"说明.txt":                 []byte("not an image"),
-	})
+	}
+	writeZip(t, filepath.Join(libRoot, "海贼王", "合集.cbz"), nested)
 	// Root-level archive: one series per archive.
 	writeZip(t, filepath.Join(libRoot, "独立短篇.cbz"), map[string][]byte{
 		"Ch1/001.png": red, "Ch2/001.png": blue,
@@ -96,67 +96,72 @@ func TestScanNestedChaptersAndRescan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Warnings == nil {
-		t.Log("no warnings")
-	}
 	if res.Series != 2 {
 		t.Fatalf("series=%d want 2 (warnings=%v)", res.Series, res.Warnings)
 	}
-	if res.Books != 8 {
-		t.Fatalf("books=%d want 8 (warnings=%v)", res.Books, res.Warnings)
+	if res.Books != 3 {
+		t.Fatalf("books=%d want 3 (warnings=%v)", res.Books, res.Warnings)
 	}
 
 	books, err := st.ListBooks(lib.ID, "", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 海贼王: vol1 + 5 chapters from 合集.
 	var onePiece []*model.Book
 	for _, b := range books {
 		if b.SeriesTitle == "海贼王" {
 			onePiece = append(onePiece, b)
 		}
-	}
-	if len(onePiece) != 6 {
-		t.Fatalf("海贼王 books=%d want 6: %+v", len(onePiece), onePiece)
-	}
-	// Ordering is numberSort; multi-chapter archive forces a stable 1..N sequence.
-	for i, b := range onePiece {
-		if b.NumberSort != float64(i+1) {
-			t.Errorf("book %d (%s) numberSort=%v want %d", i, b.Title, b.NumberSort, i+1)
+		if b.ChapterPath != "" {
+			t.Errorf("book %q still uses virtual chapter path %q", b.Name, b.ChapterPath)
 		}
 	}
-	titles := make([]string, len(onePiece))
-	for i, b := range onePiece {
-		titles[i] = b.Title
+	if len(onePiece) != 2 {
+		t.Fatalf("海贼王 books=%d want 2: %+v", len(onePiece), onePiece)
 	}
-	// Find and check chapter page counts.
-	counts := map[string]int{}
-	for _, b := range onePiece {
-		counts[b.Title] = b.PageCount
+	if onePiece[0].Title != "vol1" || onePiece[0].NumberSort != 1 || onePiece[0].PageCount != 2 {
+		t.Errorf("vol1 metadata wrong: %+v", onePiece[0])
 	}
-	if counts["vol1"] != 2 || counts["第1话"] != 2 || counts["第3话 / 上"] != 1 {
-		t.Errorf("unexpected page counts: %v (titles=%v)", counts, titles)
+	if onePiece[1].Title != "合集" || onePiece[1].NumberSort != 2 || onePiece[1].PageCount != 4 {
+		t.Errorf("合集 should be one 4-page book: %+v", onePiece[1])
 	}
-	// The two pages of 第1话 are sorted and dimensions were read.
-	var ch1 *model.Book
-	for _, b := range onePiece {
-		if b.Title == "第1话" {
-			ch1 = b
-		}
-	}
-	if ch1 == nil || ch1.ChapterPath != "第1话" || ch1.Name != "合集 - 第1话" {
-		t.Fatalf("chapter metadata wrong: %+v", ch1)
-	}
-	pages, err := st.GetBookPages(ch1.ID)
-	if err != nil || len(pages) != 2 {
-		t.Fatalf("pages: %v %v", pages, err)
-	}
-	if pages[0].FileName != "001.png" || pages[1].FileName != "002.png" || pages[0].Width != 32 || pages[0].Height != 48 {
-		t.Errorf("unexpected pages: %+v", pages)
+	if onePiece[1].ID != model.BookID(lib.ID, "海贼王/合集.cbz", "") {
+		t.Errorf("book ID should be derived from archive only")
 	}
 
-	// Rescan without changes: counts, IDs and numberSort must remain stable.
+	pages, err := st.GetBookPages(onePiece[1].ID)
+	if err != nil || len(pages) != 4 {
+		t.Fatalf("pages: %v %v", pages, err)
+	}
+	wantEntries := []string{"Ch1/001.png", "Ch1/002.png", "Ch2/001.png", "Ch10/001.png"}
+	for i, want := range wantEntries {
+		if pages[i].EntryName != want {
+			t.Errorf("page[%d] entry=%q want %q", i, pages[i].EntryName, want)
+		}
+	}
+	if pages[0].Width != 32 || pages[0].Height != 48 {
+		t.Errorf("dimensions not read: %+v", pages[0])
+	}
+
+	seriesList, err := st.ListSeries(lib.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rootSeries *model.Series
+	for _, s := range seriesList {
+		if s.Name == "独立短篇" {
+			rootSeries = s
+		}
+	}
+	if rootSeries == nil {
+		t.Fatalf("root archive series missing: %+v", seriesList)
+	}
+	rootBooks, _ := st.ListBooks(lib.ID, rootSeries.ID, "", nil)
+	if len(rootBooks) != 1 || rootBooks[0].PageCount != 2 || rootBooks[0].Title != "独立短篇" {
+		t.Fatalf("root archive should be one 2-page book: %+v", rootBooks)
+	}
+
+	// Rescan without changes: counts, IDs and timestamps must remain stable.
 	before := map[string]string{}
 	for _, b := range books {
 		before[b.ID] = b.UpdatedAt
@@ -175,52 +180,46 @@ func TestScanNestedChaptersAndRescan(t *testing.T) {
 	}
 	for _, b := range books2 {
 		if b.UpdatedAt != before[b.ID] {
-			t.Errorf("unchanged book %s updated_at changed: %s -> %s", b.Title, before[b.ID], b.UpdatedAt)
+			t.Errorf("unchanged book %s updated_at changed: %s -> %s", b.Name, before[b.ID], b.UpdatedAt)
 		}
 	}
 
-	// Set progress on 第1话, then rewrite 合集 adding 第4话: 第1话 ID stays, progress survives.
-	// Create a real user for progress persistence test.
+	// Progress survives rewriting the archive (same archive path = same book ID).
 	u, err := st.CreateUser("reader@example.com", "hash", []string{"USER"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.SetProgress(u.ID, ch1.ID, 1, false, "", ""); err != nil {
+	target := onePiece[1]
+	if err := st.SetProgress(u.ID, target.ID, 2, false, "", ""); err != nil {
 		t.Fatal(err)
 	}
-	writeZip(t, filepath.Join(libRoot, "海贼王", "合集.cbz"), map[string][]byte{
-		"第1话/001.png": red,
-		"第1话/002.png": blue,
-		"第4话/001.png": green,
-	})
+	nested["Ch3/001.png"] = green
+	writeZip(t, filepath.Join(libRoot, "海贼王", "合集.cbz"), nested)
 	res3, err := sc.ScanLibrary(context.Background(), lib)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res3.Removed != 4 {
-		t.Errorf("res3 removed=%d want 4 (%+v)", res3.Removed, res3)
+	if res3.NewBooks != 0 || res3.Removed != 0 {
+		t.Errorf("changed archive should keep its book ID: %+v", res3)
 	}
-	ch1b, err := st.GetBook(ch1.ID)
-	if err != nil || ch1b.Deleted || ch1b.Title != "第1话" {
-		t.Fatalf("第1话 should be stable and live: %+v err=%v", ch1b, err)
+	b, err := st.GetBook(target.ID)
+	if err != nil || b.Deleted || b.PageCount != 5 {
+		t.Fatalf("book should be updated in place: %+v err=%v", b, err)
 	}
-	p, err := st.GetProgress(u.ID, ch1.ID)
-	if err != nil || p.Page != 1 {
-		t.Fatalf("progress lost after rescan: %+v err=%v", p, err)
+	p, err := st.GetProgress(u.ID, target.ID)
+	if err != nil || p.Page != 2 {
+		t.Fatalf("progress lost after archive update: %+v err=%v", p, err)
 	}
-	all, _ := st.ListBooks(lib.ID, "", "", nil)
-	var live, deleted int
-	for _, b := range all {
-		if b.Deleted {
-			deleted++
-		} else {
-			live++
-		}
+
+	// Deleting an archive soft-deletes its single book and keeps progress.
+	if err := os.Remove(filepath.Join(libRoot, "海贼王", "vol1.cbz")); err != nil {
+		t.Fatal(err)
 	}
-	if live != 5 { // vol1, 第1话, 第4话, 独立短篇 Ch1, Ch2
-		t.Errorf("live=%d want 5, deleted=%d", live, deleted)
+	res4, err := sc.ScanLibrary(context.Background(), lib)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if deleted != 4 {
-		t.Errorf("deleted=%d want 4 (第2话, 第3话/上, 第3话/下, 第10话)", deleted)
+	if res4.Removed != 1 {
+		t.Errorf("removed=%d want 1", res4.Removed)
 	}
 }

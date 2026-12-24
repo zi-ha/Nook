@@ -143,6 +143,8 @@ CREATE TABLE IF NOT EXISTS books (
 CREATE INDEX IF NOT EXISTS idx_books_series ON books(series_id);
 CREATE INDEX IF NOT EXISTS idx_books_library ON books(library_id);
 CREATE INDEX IF NOT EXISTS idx_books_archive ON books(library_id, archive_path);
+CREATE INDEX IF NOT EXISTS idx_books_series_live ON books(series_id, deleted);
+CREATE INDEX IF NOT EXISTS idx_books_library_live ON books(library_id, deleted);
 CREATE TABLE IF NOT EXISTS book_pages (
   book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
   idx INTEGER NOT NULL,
@@ -167,6 +169,7 @@ CREATE TABLE IF NOT EXISTS read_progress (
   PRIMARY KEY(user_id, book_id)
 );
 CREATE INDEX IF NOT EXISTS idx_progress_user ON read_progress(user_id);
+CREATE INDEX IF NOT EXISTS idx_progress_book ON read_progress(book_id);
 CREATE TABLE IF NOT EXISTS readlists (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -831,6 +834,22 @@ func (s *Store) ListBooks(libraryID, seriesID, archivePath string, deleted *bool
 	return out, rows.Err()
 }
 
+// GetBookPage returns a single page by zero-based index without loading every
+// page row of the book. Used by page streaming/thumbnail requests.
+func (s *Store) GetBookPage(bookID string, idx int) (*model.Page, error) {
+	var p model.Page
+	p.Index = idx
+	err := s.db.QueryRow(`SELECT entry_name, file_name, media_type, width, height, size_bytes FROM book_pages WHERE book_id=? AND idx=?`, bookID, idx).
+		Scan(&p.EntryName, &p.FileName, &p.MediaType, &p.Width, &p.Height, &p.SizeBytes)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
 func (s *Store) GetBookPages(bookID string) ([]model.Page, error) {
 	rows, err := s.db.Query(`SELECT idx, entry_name, file_name, media_type, width, height, size_bytes FROM book_pages WHERE book_id=? ORDER BY idx`, bookID)
 	if err != nil {
@@ -844,6 +863,29 @@ func (s *Store) GetBookPages(bookID string) ([]model.Page, error) {
 			return nil, err
 		}
 		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// ListProgressBySeries returns read progress for one user restricted to the
+// books of one series, avoiding loading progress for the whole library when
+// the UI opens a single series.
+func (s *Store) ListProgressBySeries(userID, seriesID string) (map[string]*model.Progress, error) {
+	rows, err := s.db.Query(`SELECT p.user_id, p.book_id, p.page, p.completed, p.read_date, p.created_at, p.updated_at, p.device_id, p.device_name
+		FROM read_progress p JOIN books b ON b.id=p.book_id WHERE p.user_id=? AND b.series_id=?`, userID, seriesID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]*model.Progress{}
+	for rows.Next() {
+		var p model.Progress
+		var completed int
+		if err := rows.Scan(&p.UserID, &p.BookID, &p.Page, &completed, &p.ReadDate, &p.CreatedAt, &p.UpdatedAt, &p.DeviceID, &p.DeviceName); err != nil {
+			return nil, err
+		}
+		p.Completed = completed != 0
+		out[p.BookID] = &p
 	}
 	return out, rows.Err()
 }
@@ -945,6 +987,13 @@ func (s *Store) ApplyScan(libraryID string, scanned []model.ScannedSeries, warni
 		return res, err
 	}
 	defer tx.Rollback()
+
+	// Obsolete virtual chapter rows from the old sub-folder splitting model are
+	// replaced by one book per archive; remove them (and their page rows) so
+	// nothing stale can resurface in Komga clients.
+	if _, err := tx.Exec(`DELETE FROM books WHERE library_id=? AND chapter_path<>''`, libraryID); err != nil {
+		return res, err
+	}
 
 	existingSeries := map[string]*model.Series{}
 	rows, err := tx.Query(`SELECT `+seriesCols+` FROM series WHERE library_id=?`, libraryID)
@@ -1333,6 +1382,9 @@ func (s *Store) SaveBookAnalysis(libraryID, seriesID, archivePath string, analyz
 		return err
 	}
 	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM books WHERE library_id=? AND archive_path=? AND chapter_path<>''`, libraryID, archivePath); err != nil {
+		return err
+	}
 	existing := map[string]*model.Book{}
 	rows, err := tx.Query(`SELECT `+bookCols+` FROM books b JOIN series s ON s.id=b.series_id WHERE b.library_id=? AND b.archive_path=?`, libraryID, archivePath)
 	if err != nil {

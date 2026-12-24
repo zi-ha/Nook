@@ -240,12 +240,11 @@ func (s *Server) serveBookPage(w http.ResponseWriter, r *http.Request, bookID st
 		writeError(w, r, http.StatusBadRequest, "Page number does not exist")
 		return
 	}
-	pages, err := s.store.GetBookPages(b.ID)
-	if err != nil || num > len(pages) {
+	pg, err := s.store.GetBookPage(b.ID, num-1)
+	if err != nil {
 		writeError(w, r, http.StatusNotFound, "Page not found")
 		return
 	}
-	pg := pages[num-1]
 	lib, err := s.store.GetLibrary(b.LibraryID)
 	if err != nil {
 		writeError(w, r, http.StatusNotFound, "Library not found")

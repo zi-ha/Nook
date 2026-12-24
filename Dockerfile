@@ -24,11 +24,9 @@ COPY --from=build /out/nook /usr/local/bin/nook
 ENV PORT=25600 \
     HOST= \
     DATA_DIR=/data \
-    LIBRARY_DIR=/comics \
-    LIBRARY_NAME=漫画库 \
-    AUTO_LIBRARY=true \
     SCAN_ON_STARTUP=true \
     SCAN_INTERVAL_MINUTES=0 \
+    MEMORY_LIMIT_MB=128 \
     TZ=Asia/Shanghai
 
 RUN mkdir -p /data /comics

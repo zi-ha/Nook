@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -54,11 +55,9 @@ func main() {
 		port      = flag.Int("port", envInt("PORT", 25600), "HTTP listen port")
 		host      = flag.String("host", env("HOST", ""), "HTTP listen address")
 		dataDir   = flag.String("data-dir", env("DATA_DIR", "./data"), "directory for database and thumbnails")
-		libDir    = flag.String("library-dir", env("LIBRARY_DIR", ""), "optional comics directory; a library is created automatically if missing")
-		libName   = flag.String("library-name", env("LIBRARY_NAME", "漫画库"), "name of the auto-created library")
 		scanStart = flag.Bool("scan-on-startup", envBool("SCAN_ON_STARTUP", false), "scan libraries in the background at startup")
 		scanEvery = flag.Int("scan-interval-minutes", envInt("SCAN_INTERVAL_MINUTES", 0), "periodic rescan interval in minutes (0 disables)")
-		autoLib   = flag.Bool("auto-library", envBool("AUTO_LIBRARY", true), "automatically create a library for LIBRARY_DIR when no library with that root exists")
+		memLimit  = flag.Int("memory-limit-mb", envInt("MEMORY_LIMIT_MB", 128), "soft Go memory limit in MiB (0 disables)")
 		showVer   = flag.Bool("version", false, "print version and exit")
 	)
 	flag.Parse()
@@ -68,6 +67,12 @@ func main() {
 	}
 	if *port <= 0 || *port > 65535 {
 		log.Fatalf("invalid port %d", *port)
+	}
+	if *memLimit > 0 {
+		// Keep idle/scan memory bounded; Go will GC more eagerly near the limit
+		// and return memory to the OS after scans and thumbnail bursts.
+		debug.SetMemoryLimit(int64(*memLimit) << 20)
+		debug.SetGCPercent(75)
 	}
 
 	dataAbs, err := filepath.Abs(*dataDir)
@@ -100,16 +105,6 @@ func main() {
 		Version:      version,
 		ScanInterval: time.Duration(*scanEvery) * time.Minute,
 	})
-
-	// Auto library for Docker volume mount.
-	if *autoLib && strings.TrimSpace(*libDir) != "" {
-		lib, err := srv.AutoCreateLibrary(*libName, *libDir)
-		if err != nil {
-			log.Printf("WARNING: auto library skipped: %v", err)
-		} else {
-			log.Printf("Library ready: %s -> %s", lib.Name, lib.Root)
-		}
-	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

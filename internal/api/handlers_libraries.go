@@ -6,9 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-
-	"nook/internal/model"
-	"nook/internal/store"
 )
 
 func (s *Server) handleListLibraries(w http.ResponseWriter, r *http.Request) {
@@ -141,34 +138,4 @@ func (s *Server) handleScanLibrary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
-}
-
-// AutoCreateLibrary ensures a library exists for the given root (used at startup in Docker).
-func (s *Server) AutoCreateLibrary(name, root string) (*model.Library, error) {
-	abs, err := validateLibraryRoot(root)
-	if err != nil {
-		return nil, err
-	}
-	libs, err := s.store.ListLibraries()
-	if err != nil {
-		return nil, err
-	}
-	for _, l := range libs {
-		if filepath.Clean(l.Root) == filepath.Clean(abs) {
-			return l, nil
-		}
-	}
-	if strings.TrimSpace(name) == "" {
-		name = filepath.Base(abs)
-	}
-	lib, err := s.store.CreateLibrary(name, abs)
-	if errors.Is(err, store.ErrConflict) {
-		// A library with this name already points elsewhere; reuse it rather than failing startup.
-		for _, l := range libs {
-			if strings.EqualFold(l.Name, name) {
-				return l, nil
-			}
-		}
-	}
-	return lib, err
 }

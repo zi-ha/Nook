@@ -1,9 +1,11 @@
 // Package scanner walks comic libraries and turns archives into series and books.
 //
-// The key extension over stock Komga: when an archive contains image files in
-// several sub-directories, every directory that directly contains images
-// becomes its own virtual book (i.e. a chapter the reader can select), instead
-// of flattening the whole archive into one book.
+// The model follows Komga: every archive file is one book (like an EPUB, which
+// stays a single book even though it contains an internal chapter structure),
+// and every directory that directly contains archives is one series. Images
+// inside an archive may live in nested sub-folders; they are all pages of the
+// same book, ordered naturally by their full path inside the archive. Internal
+// folders never become separate books.
 package scanner
 
 import (
@@ -19,6 +21,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -59,6 +63,19 @@ func isIgnoredDir(name string) bool {
 	return false
 }
 
+// scanConcurrency bounds parallel archive parsing. Dimension probing reads only
+// image headers, so a handful of workers keeps CPU busy without large memory use.
+func scanConcurrency() int {
+	n := runtime.NumCPU()
+	if n > 4 {
+		n = 4
+	}
+	if n < 1 {
+		n = 1
+	}
+	return n
+}
+
 // ScanLibrary scans one library incrementally. It is safe to call concurrently:
 // scans are queued behind a mutex.
 func (s *Scanner) ScanLibrary(ctx context.Context, lib *model.Library) (model.ScanResult, error) {
@@ -70,10 +87,23 @@ func (s *Scanner) AnalyzeLibrary(ctx context.Context, lib *model.Library) (model
 	return s.scanLibrary(ctx, lib, true)
 }
 
+type archiveFile struct {
+	rel string
+	abs string
+	mod int64
+	sz  int64
+}
+
 func (s *Scanner) scanLibrary(ctx context.Context, lib *model.Library, force bool) (model.ScanResult, error) {
 	start := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Return decoded-page/scan garbage to the OS once a scan is done instead of
+	// keeping it in Go's heap until the next GC cycle.
+	defer func() {
+		runtime.GC()
+		debug.FreeOSMemory()
+	}()
 
 	var res model.ScanResult
 	rootAbs, err := filepath.Abs(lib.Root)
@@ -98,12 +128,6 @@ func (s *Scanner) scanLibrary(ctx context.Context, lib *model.Library, force boo
 		prevByArchive[b.ArchivePath] = append(prevByArchive[b.ArchivePath], b)
 	}
 
-	type archiveFile struct {
-		rel string
-		abs string
-		mod int64
-		sz  int64
-	}
 	var files []archiveFile
 	walkErr := filepath.WalkDir(rootAbs, func(p string, d fs.DirEntry, werr error) error {
 		if werr != nil {
@@ -145,10 +169,70 @@ func (s *Scanner) scanLibrary(ctx context.Context, lib *model.Library, force boo
 	}
 	sort.Slice(files, func(i, j int) bool { return archive.NaturalLess(files[i].rel, files[j].rel) })
 
-	groups := map[string]*model.ScannedSeries{}
-	for _, f := range files {
+	// Reuse unchanged single-book archives; parse the rest in a bounded pool.
+	results := make([]*model.ScannedBook, len(files))
+	var todo []int
+	for i, f := range files {
+		prev := prevByArchive[f.rel]
+		// Only the current model's shape is reusable: exactly one root book.
+		if len(prev) == 1 && prev[0].ChapterPath == "" && prev[0].FileMtime == f.mod &&
+			prev[0].SizeBytes == f.sz && prev[0].PageCount > 0 && !force {
+			b := reuseBook(prev[0])
+			results[i] = &b
+			continue
+		}
+		todo = append(todo, i)
+	}
+
+	if len(todo) > 0 {
+		workers := scanConcurrency()
+		if workers > len(todo) {
+			workers = len(todo)
+		}
+		jobs := make(chan int)
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					if ctx.Err() != nil {
+						continue
+					}
+					f := files[idx]
+					book, warn := scanArchive(lib.ID, f.rel, f.abs, f.mod, f.sz)
+					if warn != "" {
+						mu.Lock()
+						res.Warnings = appendWarning(res.Warnings, warn)
+						mu.Unlock()
+					}
+					if book != nil {
+						results[idx] = book
+					}
+				}
+			}()
+		}
+		for _, idx := range todo {
+			if err := ctx.Err(); err != nil {
+				close(jobs)
+				wg.Wait()
+				return res, err
+			}
+			jobs <- idx
+		}
+		close(jobs)
+		wg.Wait()
 		if err := ctx.Err(); err != nil {
 			return res, err
+		}
+	}
+
+	groups := map[string]*model.ScannedSeries{}
+	for i, f := range files {
+		b := results[i]
+		if b == nil {
+			continue
 		}
 		seriesKey, seriesName := seriesIdentity(f.rel)
 		grp := groups[seriesKey]
@@ -164,27 +248,10 @@ func (s *Scanner) scanLibrary(ctx context.Context, lib *model.Library, force boo
 		if f.mod > grp.FileMtime {
 			grp.FileMtime = f.mod
 		}
-
-		prev := prevByArchive[f.rel]
-		unchanged := len(prev) > 0 && !force
-		for _, b := range prev {
-			if b.FileMtime != f.mod || b.SizeBytes != f.sz || b.PageCount <= 0 {
-				unchanged = false
-				break
-			}
-		}
-		if unchanged {
-			grp.Books = append(grp.Books, reuseBooks(prev)...)
-			continue
-		}
-
-		books, warn := scanArchive(lib.ID, f.rel, f.abs, f.mod, f.sz)
-		if warn != "" {
-			res.Warnings = appendWarning(res.Warnings, warn)
-		}
-		grp.Books = append(grp.Books, books...)
+		grp.Books = append(grp.Books, *b)
 	}
-
+	// Keep groups with no readable archives out of the scan result; their
+	// previous rows will be soft-deleted by ApplyScan.
 	scanned := make([]model.ScannedSeries, 0, len(groups))
 	for _, grp := range groups {
 		if len(grp.Books) == 0 {
@@ -216,7 +283,7 @@ func appendWarning(list []string, w string) []string {
 
 func boolPtr(b bool) *bool { return &b }
 
-// seriesIdentity maps an archive path to its series grouping.
+// seriesIdentity maps an archive path to its series grouping, matching Komga:
 // - Archive directly in the library root: one series per archive, named after the archive.
 // - Archive inside a folder: all archives directly in that folder belong to one series named after the folder.
 func seriesIdentity(rel string) (key, name string) {
@@ -250,60 +317,69 @@ func quickHash(parts ...string) string {
 	return hex.EncodeToString(h[:])
 }
 
-// reuseBooks converts already-indexed books into scan candidates without reopening the archive.
-func reuseBooks(prev []*model.Book) []model.ScannedBook {
-	out := make([]model.ScannedBook, 0, len(prev))
-	multi := len(prev) > 1
-	for i, b := range prev {
-		if b.ChapterPath != "" {
-			multi = true
-		}
-		out = append(out, model.ScannedBook{
-			ID:          b.ID,
-			ScanKey:     b.ScanKey,
-			ArchivePath: b.ArchivePath,
-			ArchiveName: b.ArchiveName,
-			ChapterPath: b.ChapterPath,
-			Name:        b.Name,
-			Title:       b.Title,
-			NumberText:  b.NumberText,
-			NumberSort:  b.NumberSort,
-			PageCount:   b.PageCount,
-			SizeBytes:   b.SizeBytes,
-			MediaType:   b.MediaType,
-			FileMtime:   b.FileMtime,
-			FileHash:    b.FileHash,
-			Summary:     b.Summary,
-			Publisher:   b.Publisher,
-			Language:    b.Language,
-			ReleaseDate: b.ReleaseDate,
-			Tags:        b.Tags,
-			Authors:     b.Authors,
-			AgeRating:   b.AgeRating,
-			Pages:       nil, // keep existing pages
-			Multi:       multi,
-			ArchiveRel:  b.ArchivePath,
-			ChapterIdx:  i,
-		})
+// reuseBook converts an already-indexed book into a scan candidate without reopening the archive.
+func reuseBook(b *model.Book) model.ScannedBook {
+	return model.ScannedBook{
+		ID:          b.ID,
+		ScanKey:     b.ScanKey,
+		ArchivePath: b.ArchivePath,
+		ArchiveName: b.ArchiveName,
+		ChapterPath: "",
+		Name:        b.Name,
+		Title:       b.Title,
+		NumberText:  b.NumberText,
+		NumberSort:  b.NumberSort,
+		PageCount:   b.PageCount,
+		SizeBytes:   b.SizeBytes,
+		MediaType:   b.MediaType,
+		FileMtime:   b.FileMtime,
+		FileHash:    b.FileHash,
+		Summary:     b.Summary,
+		Publisher:   b.Publisher,
+		Language:    b.Language,
+		ReleaseDate: b.ReleaseDate,
+		Tags:        b.Tags,
+		Authors:     b.Authors,
+		AgeRating:   b.AgeRating,
+		Pages:       nil, // keep existing pages
+		ArchiveRel:  b.ArchivePath,
 	}
-	return out
 }
 
-type imageGroup struct {
-	dir   string
-	pages []model.ScannedPage
+// findComicInfo picks the ComicInfo.xml of an archive. The archive root is
+// canonical; if it is absent and there is exactly one nested ComicInfo.xml it
+// is used as a fallback for archives exported with a single top-level folder.
+func findComicInfo(entries []archive.Entry) string {
+	fallback := ""
+	count := 0
+	for _, ent := range entries {
+		if !strings.EqualFold(pathBase(ent.Name), "comicinfo.xml") {
+			continue
+		}
+		if archive.EntryDir(ent.Name) == "" {
+			return ent.Name
+		}
+		count++
+		fallback = ent.Name
+	}
+	if count == 1 {
+		return fallback
+	}
+	return ""
 }
 
-// scanArchive opens one archive and produces one virtual book per image-bearing directory.
-func scanArchive(libraryID, rel, abs string, mod, sz int64) ([]model.ScannedBook, string) {
+// scanArchive opens one archive and produces exactly one book containing every
+// readable image as a page, like Komga (and like an EPUB being a single book).
+func scanArchive(libraryID, rel, abs string, mod, sz int64) (*model.ScannedBook, string) {
 	a, err := archive.Open(abs)
 	if err != nil {
 		return nil, fmt.Sprintf("%s: %v", rel, err)
 	}
 	defer a.Close()
+	entries := a.Entries()
 
-	groupMap := map[string]*imageGroup{}
-	for _, ent := range a.Entries() {
+	pages := make([]model.ScannedPage, 0, len(entries))
+	for _, ent := range entries {
 		if archive.IsIgnoredEntry(ent.Name) {
 			continue
 		}
@@ -311,15 +387,8 @@ func scanArchive(libraryID, rel, abs string, mod, sz int64) ([]model.ScannedBook
 		if !ok {
 			continue
 		}
-		dir := archive.EntryDir(ent.Name)
-		g := groupMap[dir]
-		if g == nil {
-			g = &imageGroup{dir: dir}
-			groupMap[dir] = g
-		}
-		// Only determine dimensions for formats the standard decoders understand.
 		w, h := imageDimensions(a, ent.Name, mt)
-		g.pages = append(g.pages, model.ScannedPage{
+		pages = append(pages, model.ScannedPage{
 			EntryName: ent.Name,
 			FileName:  pathBase(ent.Name),
 			MediaType: mt,
@@ -328,147 +397,73 @@ func scanArchive(libraryID, rel, abs string, mod, sz int64) ([]model.ScannedBook
 			SizeBytes: ent.Size,
 		})
 	}
-	if len(groupMap) == 0 {
+	if len(pages) == 0 {
 		return nil, ""
 	}
+	sort.SliceStable(pages, func(i, j int) bool { return archive.NaturalLess(pages[i].EntryName, pages[j].EntryName) })
 
-	dirs := make([]string, 0, len(groupMap))
-	for d := range groupMap {
-		dirs = append(dirs, d)
-	}
-	sort.Slice(dirs, func(i, j int) bool { return archive.NaturalLess(dirs[i], dirs[j]) })
-
-	// Locate ComicInfo.xml files (archive root and per-chapter directories).
-	infoEntries := map[string]string{}
-	for _, ent := range a.Entries() {
-		if strings.EqualFold(pathBase(ent.Name), "comicinfo.xml") {
-			dir := archive.EntryDir(ent.Name)
-			if _, ok := infoEntries[dir]; !ok {
-				infoEntries[dir] = ent.Name
+	var ci *comicinfo.Info
+	if infoName := findComicInfo(entries); infoName != "" {
+		if rc, err := a.Open(infoName); err == nil {
+			if parsed, perr := comicinfo.Parse(rc); perr == nil {
+				ci = parsed
 			}
+			_ = rc.Close()
 		}
-	}
-	infoCache := map[string]*comicinfo.Info{}
-	loadInfo := func(dir string) *comicinfo.Info {
-		if ci, ok := infoCache[dir]; ok {
-			return ci
-		}
-		var ci *comicinfo.Info
-		if name := infoEntries[dir]; name != "" {
-			if rc, err := a.Open(name); err == nil {
-				if parsed, perr := comicinfo.Parse(rc); perr == nil {
-					ci = parsed
-				}
-				_ = rc.Close()
-			}
-		}
-		infoCache[dir] = ci
-		return ci
-	}
-	chapterInfo := func(dir string) *comicinfo.Info {
-		if ci := loadInfo(dir); ci != nil {
-			return ci
-		}
-		if dir != "" {
-			return loadInfo("")
-		}
-		return nil
 	}
 
 	archiveBase := strings.TrimSuffix(pathBase(rel), filepath.Ext(rel))
-	multi := !(len(dirs) == 1 && dirs[0] == "")
-	mediaType := archiveMediaType(rel)
-	fileHash := quickHash(rel, fmt.Sprint(sz), fmt.Sprint(mod))
-
-	books := make([]model.ScannedBook, 0, len(dirs))
-	for idx, d := range dirs {
-		g := groupMap[d]
-		sort.SliceStable(g.pages, func(i, j int) bool { return archive.NaturalLess(g.pages[i].EntryName, g.pages[j].EntryName) })
-		title := archiveBase
-		if d != "" {
-			title = strings.ReplaceAll(d, "/", " / ")
-		}
-		numSort := 1.0
-		numText := "1"
-		if !multi {
-			if v, txt, ok := archive.ExtractNumber(archiveBase); ok {
-				numSort, numText = v, txt
-			}
-		} else {
-			leaf := d
-			if leaf == "" {
-				leaf = archiveBase
-			} else if i := strings.LastIndex(leaf, "/"); i >= 0 {
-				leaf = leaf[i+1:]
-			}
-			if v, txt, ok := archive.ExtractNumber(leaf); ok {
-				numSort, numText = v, txt
-			} else {
-				numSort, numText = float64(idx+1), fmt.Sprint(idx+1)
-			}
-		}
-		var ci *comicinfo.Info
-		if infoEntries[d] != "" || d != "" {
-			ci = chapterInfo(d)
-		}
-		if ci != nil {
-			if ci.Title != "" {
-				title = ci.Title
-			}
-			if !multi && ci.Number != "" {
-				if f, err := strconv.ParseFloat(strings.TrimSpace(ci.Number), 64); err == nil {
-					numSort, numText = f, strings.TrimSpace(ci.Number)
-				}
-			}
-		}
-		name := archiveBase
-		if multi {
-			if d != "" {
-				name = archiveBase + " - " + title
-			}
-		}
-		chapterPath := d
-		var summary, publisher, language, releaseDate, mangaDir string
-		var tags []string
-		var authors []model.Author
-		if ci != nil {
-			summary = ci.Summary
-			publisher = ci.Publisher
-			language = ci.LanguageISO
-			releaseDate = ci.ReleaseDate
-			tags = ci.AllTags()
-			authors = append([]model.Author{}, ci.Authors...)
-			mangaDir = ci.ReadingDirection()
-		}
-		books = append(books, model.ScannedBook{
-			ID:          model.BookID(libraryID, rel, chapterPath),
-			ScanKey:     rel + "\x00" + chapterPath,
-			ArchivePath: rel,
-			ArchiveName: archiveBase,
-			ChapterPath: chapterPath,
-			Name:        name,
-			Title:       title,
-			NumberText:  numText,
-			NumberSort:  numSort,
-			PageCount:   len(g.pages),
-			SizeBytes:   sz,
-			MediaType:   mediaType,
-			FileMtime:   mod,
-			FileHash:    fileHash,
-			Summary:     summary,
-			Publisher:   publisher,
-			Language:    language,
-			ReleaseDate: releaseDate,
-			Tags:        tags,
-			Authors:     authors,
-			MangaDir:    mangaDir,
-			Pages:       g.pages,
-			Multi:       multi,
-			ArchiveRel:  rel,
-			ChapterIdx:  idx,
-		})
+	title := archiveBase
+	numSort := 0.0
+	numText := ""
+	if v, txt, ok := archive.ExtractNumber(archiveBase); ok {
+		numSort, numText = v, txt
 	}
-	return books, ""
+	var summary, publisher, language, releaseDate, mangaDir string
+	var tags []string
+	var authors []model.Author
+	if ci != nil {
+		if ci.Title != "" {
+			title = ci.Title
+		}
+		if ci.Number != "" {
+			if f, err := strconv.ParseFloat(strings.TrimSpace(ci.Number), 64); err == nil {
+				numSort, numText = f, strings.TrimSpace(ci.Number)
+			}
+		}
+		summary = ci.Summary
+		publisher = ci.Publisher
+		language = ci.LanguageISO
+		releaseDate = ci.ReleaseDate
+		tags = ci.AllTags()
+		authors = append([]model.Author{}, ci.Authors...)
+		mangaDir = ci.ReadingDirection()
+	}
+	return &model.ScannedBook{
+		ID:          model.BookID(libraryID, rel, ""),
+		ScanKey:     rel + "\x00",
+		ArchivePath: rel,
+		ArchiveName: archiveBase,
+		ChapterPath: "",
+		Name:        archiveBase,
+		Title:       title,
+		NumberText:  numText,
+		NumberSort:  numSort,
+		PageCount:   len(pages),
+		SizeBytes:   sz,
+		MediaType:   archiveMediaType(rel),
+		FileMtime:   mod,
+		FileHash:    quickHash(rel, fmt.Sprint(sz), fmt.Sprint(mod)),
+		Summary:     summary,
+		Publisher:   publisher,
+		Language:    language,
+		ReleaseDate: releaseDate,
+		Tags:        tags,
+		Authors:     authors,
+		MangaDir:    mangaDir,
+		Pages:       pages,
+		ArchiveRel:  rel,
+	}, ""
 }
 
 func imageDimensions(a archive.Archive, name, mediaType string) (int, int) {
@@ -490,47 +485,45 @@ func imageDimensions(a archive.Archive, name, mediaType string) (int, int) {
 }
 
 // orderSeriesBooks gives every series a deterministic reading order.
-// When a series contains multi-chapter archives, numberSort becomes the
-// 1-based position in natural archive/chapter order so that Tachiyomi/Mihon's
-// chapter numbering and progress endpoint line up with what users see.
+// Parsed numbers (from ComicInfo or the archive filename) are used first, with
+// natural path order as tie-breaker. If numbering is missing or duplicated,
+// numberSort is normalised to 1..N so Komga clients and Tachiyomi progress
+// endpoints never see two books sharing a chapter number.
 func orderSeriesBooks(grp *model.ScannedSeries) {
-	hasMulti := false
-	for _, b := range grp.Books {
-		if b.Multi {
-			hasMulti = true
-			break
-		}
-	}
 	sort.SliceStable(grp.Books, func(i, j int) bool {
 		a, b := grp.Books[i], grp.Books[j]
-		if a.ArchiveRel != b.ArchiveRel {
-			return archive.NaturalLess(a.ArchiveRel, b.ArchiveRel)
-		}
-		if a.ChapterIdx != b.ChapterIdx {
-			return a.ChapterIdx < b.ChapterIdx
-		}
-		return archive.NaturalLess(a.Title, b.Title)
-	})
-	if hasMulti {
-		for i := range grp.Books {
-			grp.Books[i].NumberSort = float64(i + 1)
-			grp.Books[i].NumberText = fmt.Sprint(i + 1)
-		}
-		return
-	}
-	sort.SliceStable(grp.Books, func(i, j int) bool {
-		a, b := grp.Books[i], grp.Books[j]
-		if a.NumberSort != b.NumberSort {
+		an, bn := a.NumberSort > 0, b.NumberSort > 0
+		if an && bn && a.NumberSort != b.NumberSort {
 			return a.NumberSort < b.NumberSort
+		}
+		if an != bn {
+			return an
 		}
 		return archive.NaturalLess(a.ArchiveRel, b.ArchiveRel)
 	})
+	valid := true
+	for i := range grp.Books {
+		b := grp.Books[i]
+		if b.NumberSort <= 0 || (i > 0 && b.NumberSort <= grp.Books[i-1].NumberSort) {
+			valid = false
+			break
+		}
+	}
+	if valid {
+		return
+	}
+	for i := range grp.Books {
+		grp.Books[i].NumberSort = float64(i + 1)
+		if strings.TrimSpace(grp.Books[i].NumberText) == "" || grp.Books[i].NumberText == "0" {
+			grp.Books[i].NumberText = strconv.Itoa(i + 1)
+		}
+	}
 }
 
 // --- analysis & metadata refresh ---
 
 // AnalyzeBook re-parses the archive containing the book, refreshing pages and
-// file-derived metadata for every chapter in that archive.
+// file-derived metadata for the book.
 func (s *Scanner) AnalyzeBook(ctx context.Context, bookID string) error {
 	book, err := s.store.GetBook(bookID)
 	if err != nil {
@@ -583,14 +576,14 @@ func (s *Scanner) analyzeArchive(ctx context.Context, libraryID, seriesID, rel s
 	if err != nil {
 		return fmt.Errorf("archive is not accessible: %w", err)
 	}
-	books, warn := scanArchive(libraryID, rel, abs, fi.ModTime().Unix(), fi.Size())
-	if len(books) == 0 {
+	book, warn := scanArchive(libraryID, rel, abs, fi.ModTime().Unix(), fi.Size())
+	if book == nil {
 		if warn != "" {
 			return fmt.Errorf("%s", warn)
 		}
 		return fmt.Errorf("no readable pages in %s", rel)
 	}
-	return s.store.SaveBookAnalysis(libraryID, seriesID, rel, books)
+	return s.store.SaveBookAnalysis(libraryID, seriesID, rel, []model.ScannedBook{*book})
 }
 
 // RefreshBookMetadata re-reads ComicInfo.xml for one book and updates unlocked fields.
@@ -668,37 +661,22 @@ func (s *Scanner) refreshArchiveMetadata(ctx context.Context, libraryID, rel str
 		return err
 	}
 	defer a.Close()
-	infoEntries := map[string]string{}
-	for _, ent := range a.Entries() {
-		if strings.EqualFold(pathBase(ent.Name), "comicinfo.xml") {
-			dir := archive.EntryDir(ent.Name)
-			if _, ok := infoEntries[dir]; !ok {
-				infoEntries[dir] = ent.Name
-			}
-		}
+	infoName := findComicInfo(a.Entries())
+	if infoName == "" {
+		return nil
 	}
-	if len(infoEntries) == 0 {
+	rc, err := a.Open(infoName)
+	if err != nil {
+		return err
+	}
+	ci, perr := comicinfo.Parse(rc)
+	_ = rc.Close()
+	if perr != nil || ci == nil {
 		return nil
 	}
 	for _, b := range books {
 		if err := ctx.Err(); err != nil {
 			return err
-		}
-		name := infoEntries[b.ChapterPath]
-		if name == "" && b.ChapterPath != "" {
-			name = infoEntries[""]
-		}
-		if name == "" {
-			continue
-		}
-		rc, err := a.Open(name)
-		if err != nil {
-			continue
-		}
-		ci, perr := comicinfo.Parse(rc)
-		_ = rc.Close()
-		if perr != nil || ci == nil {
-			continue
 		}
 		if err := s.applyComicInfo(b, ci); err != nil {
 			return err

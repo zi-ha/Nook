@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -40,6 +41,13 @@ type Server struct {
 	scanEvery  time.Duration
 	httpClient *http.Client
 	thumbMu    sync.Mutex
+	// thumbLocks serialises thumbnail generation per book while letting
+	// different covers render in parallel. thumbSem bounds how many full-size
+	// pages are being decoded at once so memory stays predictable.
+	thumbLocks sync.Map
+	thumbSem   chan struct{}
+	gcMu       sync.Mutex
+	gcTimer    *time.Timer
 }
 
 func New(st *store.Store, sc *scanner.Scanner, cfg Config) *Server {
@@ -51,7 +59,20 @@ func New(st *store.Store, sc *scanner.Scanner, cfg Config) *Server {
 	if cfg.ServerName == "" {
 		cfg.ServerName = "Nook"
 	}
-	return &Server{cfg: cfg, store: st, scanner: sc, thumbDir: thumbDir, scanEvery: cfg.ScanInterval}
+	return &Server{cfg: cfg, store: st, scanner: sc, thumbDir: thumbDir, scanEvery: cfg.ScanInterval, thumbSem: make(chan struct{}, 2)}
+}
+
+// scheduleMemoryRelease returns decoded-image garbage to the OS shortly after
+// a burst of thumbnail work finishes, instead of holding it until the next GC.
+func (s *Server) scheduleMemoryRelease() {
+	s.gcMu.Lock()
+	defer s.gcMu.Unlock()
+	if s.gcTimer != nil {
+		s.gcTimer.Stop()
+	}
+	s.gcTimer = time.AfterFunc(3*time.Second, func() {
+		debug.FreeOSMemory()
+	})
 }
 
 type ctxKey int
@@ -124,6 +145,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	s.routes(mux)
 	var h http.Handler = mux
+	h = gzipMiddleware(h)
 	h = s.authMiddleware(h)
 	h = s.corsMiddleware(h)
 	h = s.recoverMiddleware(h)

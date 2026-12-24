@@ -9,17 +9,8 @@ services:
     restart: unless-stopped
     ports:
       - "25600:25600"
-    environment:
-      # 漫画目录（容器内路径，对应下面 volumes 的 /comics）
-      LIBRARY_DIR: /comics
-      LIBRARY_NAME: 漫画库
-      # 数据目录：SQLite 数据库、缩略图缓存、初始密码文件
-      DATA_DIR: /data
-      AUTO_LIBRARY: "true"
-      SCAN_ON_STARTUP: "true"
-      # 周期性重扫间隔（分钟），0 表示关闭；例如设为 60 表示每小时重扫一次
-      SCAN_INTERVAL_MINUTES: "0"
-      TZ: Asia/Shanghai
     volumes:
+      # 数据目录（SQLite 数据库、缩略图缓存）
       - ./data:/data
+      # 只是一个可选挂载点，不会自动创建资料库；首次打开网页后自己「浏览…」选择文件夹
       - ./comics:/comics

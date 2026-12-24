@@ -2,52 +2,88 @@ package api
 
 import (
 	"bytes"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"nook/internal/imageutil"
 	"nook/internal/model"
 )
 
-// ensureBookThumb returns the cached 400x600 cover JPEG for a book, generating it on demand.
+func cachedThumb(path string, mtime int64) ([]byte, bool) {
+	fi, err := os.Stat(path)
+	if err != nil || fi.Size() == 0 || fi.ModTime().Unix() < mtime {
+		return nil, false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) == 0 {
+		return nil, false
+	}
+	return data, true
+}
+
+func (s *Server) bookThumbLock(bookID string) *sync.Mutex {
+	v, _ := s.thumbLocks.LoadOrStore(bookID, &sync.Mutex{})
+	return v.(*sync.Mutex)
+}
+
+// ensureBookThumb returns the cached 400x600 cover JPEG for a book, generating
+// it on demand. Cache hits take no lock; concurrent requests for the same book
+// wait for one generation, while different books can decode in parallel (up to
+// the decode semaphore) instead of queueing behind one global mutex.
 func (s *Server) ensureBookThumb(b *model.Book) ([]byte, error) {
 	dir := filepath.Join(s.thumbDir, "books")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
 	dst := filepath.Join(dir, b.ID+".jpg")
-	s.thumbMu.Lock()
-	defer s.thumbMu.Unlock()
-	if fi, err := os.Stat(dst); err == nil && fi.Size() > 0 && fi.ModTime().Unix() >= b.FileMtime {
-		if data, err := os.ReadFile(dst); err == nil {
-			return data, nil
-		}
+	if data, ok := cachedThumb(dst, b.FileMtime); ok {
+		return data, nil
 	}
+	mu := s.bookThumbLock(b.ID)
+	mu.Lock()
+	defer mu.Unlock()
+	if data, ok := cachedThumb(dst, b.FileMtime); ok {
+		return data, nil
+	}
+
 	var data []byte
 	lib, err := s.store.GetLibrary(b.LibraryID)
 	if err == nil {
-		pages, _ := s.store.GetBookPages(b.ID)
-		if len(pages) > 0 {
+		if pg, perr := s.store.GetBookPage(b.ID, 0); perr == nil && pg != nil {
 			abs := filepath.Join(lib.Root, filepath.FromSlash(b.ArchivePath))
-			data, _ = imageutil.ThumbnailFromArchive(abs, pages[0].EntryName)
+			s.thumbSem <- struct{}{}
+			data, _ = imageutil.ThumbnailFromArchive(abs, pg.EntryName)
+			<-s.thumbSem
 		}
 	}
-	if len(data) == 0 {
+	generated := len(data) > 0
+	if !generated {
 		data = imageutil.Placeholder(b.Name)
 	}
-	tmp := dst + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err == nil {
-		_ = os.Remove(dst)
-		_ = os.Rename(tmp, dst)
+	if tmp, err := os.CreateTemp(dir, b.ID+"-*.jpg.tmp"); err == nil {
+		tmpName := tmp.Name()
+		_, werr := tmp.Write(data)
+		cerr := tmp.Close()
+		if werr == nil && cerr == nil {
+			_ = os.Remove(dst)
+			_ = os.Rename(tmpName, dst)
+		} else {
+			_ = os.Remove(tmpName)
+		}
+	}
+	if generated {
+		s.scheduleMemoryRelease()
 	}
 	return data, nil
 }
 
 func (s *Server) serveJPEG(w http.ResponseWriter, r *http.Request, data []byte, etag string) {
 	w.Header().Set("Content-Type", "image/jpeg")
-	w.Header().Set("Cache-Control", "private, max-age=3600")
+	w.Header().Set("Cache-Control", "private, max-age=86400")
 	w.Header().Set("ETag", etag)
 	http.ServeContent(w, r, "thumbnail.jpg", time.Unix(0, 0), bytes.NewReader(data))
 }
@@ -63,7 +99,7 @@ func (s *Server) handleBookThumbnail(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusInternalServerError, "Could not create thumbnail")
 		return
 	}
-	s.serveJPEG(w, r, data, `"bt-`+b.ID+`"`)
+	s.serveJPEG(w, r, data, fmt.Sprintf(`"bt-%s-%d"`, b.ID, b.FileMtime))
 }
 
 func (s *Server) handleBookThumbnails(w http.ResponseWriter, r *http.Request) {
