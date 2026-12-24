@@ -1,4 +1,4 @@
-/* Komga Lite web UI — vanilla JS SPA, no build step. */
+/* Nook web UI — vanilla JS SPA, no build step. */
 (() => {
   'use strict';
 
@@ -85,7 +85,7 @@
   // ---------------------------------------------------------------------------
   const state = {
     user: null,
-    server: { name: 'Komga Lite', version: '' },
+    server: { name: 'Nook', version: '' },
     libraries: [],
     seriesTotal: 0,
     filter: { status: 'ALL', sort: 'title' },
@@ -167,7 +167,7 @@
     teardownReader();
     document.body.classList.remove('sidebar-open');
     closeModal();
-    const name = state.server?.name || 'Komga Lite';
+    const name = state.server?.name || 'Nook';
     app.innerHTML = `
       <div class="login-page">
         <section class="login-art">
@@ -264,7 +264,7 @@
         <aside class="sidebar" id="sidebar">
           <a class="side-brand" href="#/">
             <span class="brand-mark">K</span>
-            <div><strong>${esc(state.server?.name || 'Komga Lite')}</strong><span>漫画库</span></div>
+            <div><strong>${esc(state.server?.name || 'Nook')}</strong><span>漫画库</span></div>
           </a>
           <div class="side-scroll">
             <a class="side-link" data-nav="home" href="#/">${icon('home')}首页</a>
@@ -523,7 +523,9 @@
     if (b.size) subParts.push(`<span>${esc(b.size)}</span>`);
     if (showArchive && !opts.hideArchive) subParts.push(`<span>${esc(b.name)}</span>`);
     const contTag = opts.continueId && opts.continueId === b.id ? `<span class="continue-tag">继续</span>` : '';
-    return `<a class="chapter-row ${cls}" href="#/read/${enc(b.id)}">
+    const editBtn = isAdmin() ? `<button class="icon-btn chapter-edit-btn" type="button" data-edit-book="${esc(b.id)}" title="编辑本章元数据" aria-label="编辑本章元数据">${icon('edit', 15)}</button>` : '';
+    return `<div class="chapter-row ${cls}">
+      <a class="chapter-hit" href="#/read/${enc(b.id)}" aria-label="阅读 ${esc(title)}"></a>
       <div class="chapter-thumb"><img src="${coverBook(b.id)}" alt="" loading="lazy" decoding="async"></div>
       <div class="chapter-main">
         <div class="chapter-title">${num ? `<span class="chapter-no">${esc(num)}</span>` : ''}<span class="ct">${esc(title)}</span>${contTag}</div>
@@ -531,8 +533,9 @@
       </div>
       <div class="chapter-status">${status}</div>
       <div class="chapter-go">${icon('chevronRight', 18)}</div>
+      ${editBtn}
       ${mini}
-    </a>`;
+    </div>`;
   }
   function pickContinue(books) {
     let inProg = null;
@@ -762,6 +765,7 @@
     if (cont) actionBtns.push(`<a class="btn btn-primary btn-lg" href="#/read/${enc(cont.book.id)}">${icon('play', 16)} ${esc(cont.label)}</a>`);
     actionBtns.push(`<button class="btn btn-outline btn-lg" id="toggleSeriesRead">${icon(allRead ? 'eye' : 'check', 16)} ${allRead ? '全部标为未读' : '全部标为已读'}</button>`);
     actionBtns.push(`<button class="btn btn-ghost btn-lg" id="addToReadListBtn">${icon('bookmark', 16)} 加入书单</button>`);
+    if (isAdmin()) actionBtns.push(`<button class="btn btn-outline btn-lg" id="editSeriesMetaBtn">${icon('edit', 16)} 编辑元数据</button>`);
 
     const rows = books.map((b) => chapterRow(b, { continueId: cont ? cont.book.id : null })).join('');
     view.innerHTML = `
@@ -815,6 +819,8 @@
     });
     const addBtn = $('#addToReadListBtn');
     if (addBtn) addBtn.addEventListener('click', () => openAddToReadList(s, books));
+    const editMetaBtn = $('#editSeriesMetaBtn');
+    if (editMetaBtn) editMetaBtn.addEventListener('click', () => openSeriesMetadataModal(s.id));
   }
 
   // ---------------------------------------------------------------------------
@@ -858,6 +864,9 @@
           </div>
           <div class="actions">
             <button class="btn btn-sm btn-primary" data-scan-lib="${esc(l.id)}">${icon('refresh', 15)} 扫描</button>
+            <button class="btn btn-sm btn-outline" data-refresh-lib="${esc(l.id)}" title="重新读取所有压缩包里的 ComicInfo.xml 元数据">${icon('book', 14)} 刷新元数据</button>
+            <button class="btn btn-sm btn-outline" data-analyze-lib="${esc(l.id)}" title="强制重新解析所有压缩包的页面与尺寸">${icon('search', 14)} 重新分析</button>
+            <button class="btn btn-sm btn-ghost" data-empty-trash="${esc(l.id)}" title="永久清除已丢失章节的残留记录及进度">${icon('trash', 14)} 清空回收站</button>
             <button class="btn btn-sm btn-outline" data-edit-lib="${esc(l.id)}">${icon('edit', 14)} 编辑</button>
             <button class="btn btn-sm btn-danger-ghost" data-del-lib="${esc(l.id)}">${icon('trash', 14)}</button>
           </div>
@@ -905,6 +914,21 @@
       ['#adminAddLib', '#adminAddLib2'].forEach((sel) => { const b = $(sel); if (b) b.addEventListener('click', open); });
       $$('[data-scan-lib]', view).forEach((b) => b.addEventListener('click', () => scanLibrary(b.dataset.scanLib, b)));
       $$('[data-edit-lib]', view).forEach((b) => b.addEventListener('click', () => openLibraryModal(libs.find((l) => l.id === b.dataset.editLib))));
+      $$('[data-refresh-lib]', view).forEach((b) => b.addEventListener('click', () => maintenanceAction(`/api/v1/libraries/${enc(b.dataset.refreshLib)}/metadata/refresh`, b, '已重新读取 ComicInfo 元数据（已锁定字段保持不变）')));
+      $$('[data-analyze-lib]', view).forEach((b) => b.addEventListener('click', () => maintenanceAction(`/api/v1/libraries/${enc(b.dataset.analyzeLib)}/analyze`, b, '深度分析完成：页面与尺寸已重新解析')));
+      $$('[data-empty-trash]', view).forEach((b) => b.addEventListener('click', () => {
+        openConfirm({
+          title: '清空回收站？',
+          message: '将<strong>永久删除</strong>所有已从磁盘消失的章节记录及其阅读进度，并移除没有任何章节的系列。磁盘上的漫画文件不会受影响，此操作不可恢复。',
+          confirmText: '清空回收站', danger: true,
+          onConfirm: async () => {
+            await api(`/api/v1/libraries/${enc(b.dataset.emptyTrash)}/empty-trash`, { method: 'POST' });
+            toast('回收站已清空');
+            await loadNavMeta();
+            route();
+          },
+        });
+      }));
       $$('[data-del-lib]', view).forEach((b) => b.addEventListener('click', () => {
         const l = libs.find((x) => x.id === b.dataset.delLib);
         if (!l) return;
@@ -1210,6 +1234,173 @@
         btn.disabled = false; btn.innerHTML = original;
       }
     });
+  }
+
+  async function maintenanceAction(path, btn, okMessage) {
+    const original = btn ? btn.innerHTML : '';
+    if (btn) { btn.disabled = true; btn.innerHTML = `<span class="spinner"></span> 处理中…`; }
+    try {
+      await api(path, { method: 'POST' });
+      toast(okMessage);
+      if (btn) { btn.disabled = false; btn.innerHTML = original; }
+      await loadNavMeta();
+    } catch (e) {
+      toast(e.message || '操作失败', 'error');
+      if (btn) { btn.disabled = false; btn.innerHTML = original; }
+    }
+  }
+
+  const csvList = (v) => String(v || '').split(/[,，]/).map((x) => x.trim()).filter(Boolean);
+  const formatAuthors = (list) => (list || []).map((a) => a.role ? `${a.name}:${a.role}` : a.name).join(', ');
+  const parseAuthors = (v) => csvList(v).map((part) => {
+    const i = part.indexOf(':');
+    if (i < 0) return { name: part, role: '' };
+    return { name: part.slice(0, i).trim(), role: part.slice(i + 1).trim() };
+  }).filter((a) => a.name);
+
+  function openSeriesMetadataModal(seriesId) {
+    return (async () => {
+      let s;
+      try { s = await api(`/api/v1/series/${enc(seriesId)}`); } catch (e) { toast(e.message || '加载失败', 'error'); return; }
+      const m = s.metadata || {};
+      const statusOpts = [['ONGOING', '连载中'], ['ENDED', '已完结'], ['HIATUS', '休刊中'], ['ABANDONED', '已弃坑']];
+      const dirOpts = [['LEFT_TO_RIGHT', '从左到右'], ['RIGHT_TO_LEFT', '从右到左（日漫）'], ['WEBTOON', '条漫（纵向）'], ['VERTICAL', '纵向']];
+      openModal(`
+        <div class="modal-head"><div><h3>编辑系列元数据</h3><p>修改会标记为已锁定，重新扫描或刷新 ComicInfo 时不会被覆盖。</p></div><button class="icon-btn" data-close-modal aria-label="关闭">${icon('x')}</button></div>
+        <form id="seriesMetaForm" class="modal-body">
+          <div class="meta-grid">
+            <div class="field"><label for="smTitle">系列标题</label><input id="smTitle" maxlength="200" value="${esc(m.title || s.name || '')}"></div>
+            <div class="field"><label for="smTitleSort">排序标题</label><input id="smTitleSort" maxlength="200" value="${esc(m.titleSort || '')}"><div class="hint">留空则按标题自动生成。</div></div>
+            <div class="field"><label for="smStatus">连载状态</label><select id="smStatus">${statusOpts.map(([v, t]) => `<option value="${v}" ${(m.status || 'ONGOING') === v ? 'selected' : ''}>${t}</option>`).join('')}</select></div>
+            <div class="field"><label for="smDir">阅读方向</label><select id="smDir">${dirOpts.map(([v, t]) => `<option value="${v}" ${(m.readingDirection || 'LEFT_TO_RIGHT') === v ? 'selected' : ''}>${t}</option>`).join('')}</select></div>
+            <div class="field"><label for="smPublisher">出版社</label><input id="smPublisher" maxlength="120" value="${esc(m.publisher || '')}"></div>
+            <div class="field"><label for="smLanguage">语言</label><input id="smLanguage" maxlength="40" placeholder="例如 zh / ja / en" value="${esc(m.language || '')}"></div>
+            <div class="field"><label for="smAge">年龄分级</label><input id="smAge" type="number" min="0" max="99" placeholder="可选" value="${m.ageRating ?? ''}"></div>
+            <div class="field"><label for="smGenres">题材（逗号分隔）</label><input id="smGenres" value="${esc((m.genres || []).join(', '))}" placeholder="冒险, 奇幻"></div>
+            <div class="field full"><label for="smTags">标签（逗号分隔）</label><input id="smTags" value="${esc((m.tags || []).join(', '))}" placeholder="少年, 热血"></div>
+            <div class="field full"><label for="smSummary">简介</label><textarea id="smSummary" maxlength="4000" placeholder="这部漫画讲了什么…">${esc(m.summary || '')}</textarea></div>
+          </div>
+          <div class="form-error" id="smErr" style="display:none"></div>
+          <div class="modal-foot meta-actions-row">
+            <button type="button" class="btn btn-ghost" id="smRefreshComicInfo">${icon('refresh', 15)} 从 ComicInfo 刷新</button>
+            <div style="display:flex;gap:8px">
+              <button type="button" class="btn btn-ghost" data-close-modal>取消</button>
+              <button type="submit" class="btn btn-primary" id="smSave">保存修改</button>
+            </div>
+          </div>
+        </form>`, { wide: true });
+      const err = $('#smErr');
+      $('#smRefreshComicInfo').addEventListener('click', async (e) => {
+        const btn = e.currentTarget; btn.disabled = true; const orig = btn.innerHTML; btn.innerHTML = `<span class="spinner"></span> 刷新中…`;
+        try {
+          await api(`/api/v1/series/${enc(seriesId)}/metadata/refresh`, { method: 'POST' });
+          toast('已从 ComicInfo 刷新（已锁定字段保持不变）');
+          closeModal(); await loadNavMeta(); route();
+        } catch (ex) { err.textContent = ex.message || '刷新失败'; err.style.display = 'block'; btn.disabled = false; btn.innerHTML = orig; }
+      });
+      $('#seriesMetaForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        err.style.display = 'none';
+        const patch = {};
+        const val = (id) => $(id).value.trim();
+        const title = val('#smTitle'), titleSort = val('#smTitleSort'), summary = val('#smSummary');
+        const publisher = val('#smPublisher'), language = val('#smLanguage'), genres = csvList($('#smGenres').value), tags = csvList($('#smTags').value);
+        const status = $('#smStatus').value, dir = $('#smDir').value;
+        const ageRaw = $('#smAge').value.trim();
+        const age = ageRaw === '' ? null : Number(ageRaw);
+        if (age !== null && (!Number.isFinite(age) || age < 0)) { err.textContent = '年龄分级必须是非负数字'; err.style.display = 'block'; return; }
+        if (title !== (m.title || s.name || '')) { patch.title = title; patch.titleLock = true; }
+        if (titleSort !== (m.titleSort || '')) { patch.titleSort = titleSort || title.toLowerCase(); patch.titleSortLock = true; }
+        if (status !== (m.status || 'ONGOING')) { patch.status = status; patch.statusLock = true; }
+        if (dir !== (m.readingDirection || 'LEFT_TO_RIGHT')) { patch.readingDirection = dir; patch.readingDirectionLock = true; }
+        if (publisher !== (m.publisher || '')) { patch.publisher = publisher; patch.publisherLock = true; }
+        if (language !== (m.language || '')) { patch.language = language; patch.languageLock = true; }
+        if (age !== (m.ageRating ?? null)) { patch.ageRating = age === null ? 0 : age; patch.ageRatingLock = true; }
+        if (JSON.stringify(genres) !== JSON.stringify(m.genres || [])) { patch.genres = genres; patch.genresLock = true; }
+        if (JSON.stringify(tags) !== JSON.stringify(m.tags || [])) { patch.tags = tags; patch.tagsLock = true; }
+        if (summary !== (m.summary || '')) { patch.summary = summary; patch.summaryLock = true; }
+        if (!Object.keys(patch).length) { closeModal(); return; }
+        const btn = $('#smSave'); btn.disabled = true; const orig = btn.innerHTML; btn.innerHTML = `<span class="spinner light"></span> 保存中…`;
+        try {
+          await api(`/api/v1/series/${enc(seriesId)}/metadata`, { method: 'PATCH', body: patch });
+          closeModal(); toast('系列元数据已更新');
+          await loadNavMeta(); route();
+        } catch (ex) { err.textContent = ex.message || '保存失败'; err.style.display = 'block'; btn.disabled = false; btn.innerHTML = orig; }
+      });
+    })();
+  }
+
+  function openBookMetadataModal(bookId) {
+    return (async () => {
+      let b;
+      try { b = await api(`/api/v1/books/${enc(bookId)}`); } catch (e) { toast(e.message || '加载失败', 'error'); return; }
+      const m = b.metadata || {};
+      openModal(`
+        <div class="modal-head"><div><h3>编辑章节元数据</h3><p>${esc(b.seriesTitle || '')} · ${esc(b.name || '')}（${b.media?.pagesCount || 0} 页）</p></div><button class="icon-btn" data-close-modal aria-label="关闭">${icon('x')}</button></div>
+        <form id="bookMetaForm" class="modal-body">
+          <div class="meta-grid">
+            <div class="field full"><label for="bmTitle">章节标题</label><input id="bmTitle" maxlength="300" value="${esc(m.title || b.name || '')}"></div>
+            <div class="field"><label for="bmNumber">章节号</label><input id="bmNumber" maxlength="40" value="${esc(m.number ?? '')}" placeholder="1"></div>
+            <div class="field"><label for="bmNumberSort">排序号</label><input id="bmNumberSort" type="number" step="any" value="${m.numberSort ?? 0}"><div class="hint">决定章节目录与“下一话”的先后顺序。</div></div>
+            <div class="field"><label for="bmPublisher">出版社</label><input id="bmPublisher" maxlength="120" value="${esc(m.publisher || '')}"></div>
+            <div class="field"><label for="bmLanguage">语言</label><input id="bmLanguage" maxlength="40" placeholder="例如 zh / ja / en" value="${esc(m.language || '')}"></div>
+            <div class="field"><label for="bmRelease">出版日期</label><input id="bmRelease" type="date" value="${esc((m.releaseDate || '').slice(0, 10))}"></div>
+            <div class="field"><label for="bmAge">年龄分级</label><input id="bmAge" type="number" min="0" max="99" placeholder="可选" value="${m.ageRating ?? ''}"></div>
+            <div class="field full"><label for="bmAuthors">作者（逗号分隔，格式 姓名:角色）</label><input id="bmAuthors" value="${esc(formatAuthors(m.authors))}" placeholder="尾田荣一郎:writer, 集英社:editor"></div>
+            <div class="field full"><label for="bmTags">标签 / 题材（逗号分隔）</label><input id="bmTags" value="${esc((m.tags || []).join(', '))}" placeholder="冒险, 少年"></div>
+            <div class="field full"><label for="bmSummary">简介</label><textarea id="bmSummary" maxlength="4000" placeholder="这一话的简介…">${esc(m.summary || '')}</textarea></div>
+          </div>
+          <div class="form-error" id="bmErr" style="display:none"></div>
+          <div class="modal-foot meta-actions-row">
+            <button type="button" class="btn btn-ghost" id="bmRefreshComicInfo">${icon('refresh', 15)} 从 ComicInfo 刷新</button>
+            <div style="display:flex;gap:8px">
+              <button type="button" class="btn btn-ghost" data-close-modal>取消</button>
+              <button type="submit" class="btn btn-primary" id="bmSave">保存修改</button>
+            </div>
+          </div>
+        </form>`, { wide: true });
+      const err = $('#bmErr');
+      $('#bmRefreshComicInfo').addEventListener('click', async (e) => {
+        const btn = e.currentTarget; btn.disabled = true; const orig = btn.innerHTML; btn.innerHTML = `<span class="spinner"></span> 刷新中…`;
+        try {
+          await api(`/api/v1/books/${enc(bookId)}/metadata/refresh`, { method: 'POST' });
+          toast('已从 ComicInfo 刷新（已锁定字段保持不变）');
+          closeModal(); route();
+        } catch (ex) { err.textContent = ex.message || '刷新失败'; err.style.display = 'block'; btn.disabled = false; btn.innerHTML = orig; }
+      });
+      $('#bookMetaForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        err.style.display = 'none';
+        const val = (id) => $(id).value.trim();
+        const patch = {};
+        const title = val('#bmTitle'), number = val('#bmNumber'), numberSort = Number($('#bmNumberSort').value);
+        const summary = val('#bmSummary'), publisher = val('#bmPublisher'), language = val('#bmLanguage');
+        const releaseDate = $('#bmRelease').value.trim();
+        const authors = parseAuthors($('#bmAuthors').value);
+        const tags = csvList($('#bmTags').value);
+        const ageRaw = $('#bmAge').value.trim();
+        const age = ageRaw === '' ? null : Number(ageRaw);
+        if (!Number.isFinite(numberSort)) { err.textContent = '排序号必须是数字'; err.style.display = 'block'; return; }
+        if (age !== null && (!Number.isFinite(age) || age < 0)) { err.textContent = '年龄分级必须是非负数字'; err.style.display = 'block'; return; }
+        if (title !== (m.title || b.name || '')) { patch.title = title; patch.titleLock = true; }
+        if (number !== (m.number ?? '')) { patch.number = number; patch.numberLock = true; }
+        if (numberSort !== (m.numberSort ?? 0)) { patch.numberSort = numberSort; patch.numberSortLock = true; }
+        if (JSON.stringify(authors) !== JSON.stringify(m.authors || [])) { patch.authors = authors; patch.authorsLock = true; }
+        if (JSON.stringify(tags) !== JSON.stringify(m.tags || [])) { patch.tags = tags; patch.tagsLock = true; }
+        if (summary !== (m.summary || '')) { patch.summary = summary; patch.summaryLock = true; }
+        if (publisher !== (m.publisher || '')) { patch.publisher = publisher; patch.publisherLock = true; }
+        if (language !== (m.language || '')) { patch.language = language; patch.languageLock = true; }
+        if (releaseDate !== ((m.releaseDate || '').slice(0, 10))) { patch.releaseDate = releaseDate; patch.releaseDateLock = true; }
+        if (age !== (m.ageRating ?? null)) { patch.ageRating = age === null ? 0 : age; patch.ageRatingLock = true; }
+        if (!Object.keys(patch).length) { closeModal(); return; }
+        const btn = $('#bmSave'); btn.disabled = true; const orig = btn.innerHTML; btn.innerHTML = `<span class="spinner light"></span> 保存中…`;
+        try {
+          await api(`/api/v1/books/${enc(bookId)}/metadata`, { method: 'PATCH', body: patch });
+          closeModal(); toast('章节元数据已更新');
+          await loadNavMeta(); route();
+        } catch (ex) { err.textContent = ex.message || '保存失败'; err.style.display = 'block'; btn.disabled = false; btn.innerHTML = orig; }
+      });
+    })();
   }
 
   function openUserModal() {
@@ -1822,10 +2013,18 @@
   // ---------------------------------------------------------------------------
   // Boot
   // ---------------------------------------------------------------------------
+  document.addEventListener('click', (e) => {
+    const editBtn = e.target.closest && e.target.closest('[data-edit-book]');
+    if (!editBtn) return;
+    e.preventDefault();
+    e.stopPropagation();
+    openBookMetadataModal(editBtn.dataset.editBook);
+  });
+
   async function boot() {
     try {
       state.server = await api('/api/v1/server/info', { auth: false });
-      document.title = `${state.server.name || 'Komga Lite'} · 漫画库`;
+      document.title = `${state.server.name || 'Nook'} · 漫画库`;
     } catch (e) { /* default branding */ }
     try {
       state.user = await api('/api/v2/users/me', { auth: false });

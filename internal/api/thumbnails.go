@@ -7,8 +7,8 @@ import (
 	"path/filepath"
 	"time"
 
-	"komga-lite/internal/imageutil"
-	"komga-lite/internal/model"
+	"nook/internal/imageutil"
+	"nook/internal/model"
 )
 
 // ensureBookThumb returns the cached 400x600 cover JPEG for a book, generating it on demand.

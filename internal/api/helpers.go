@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"komga-lite/internal/model"
-	"komga-lite/internal/store"
+	"nook/internal/model"
+	"nook/internal/store"
 )
 
 // --- JSON helpers ---
@@ -278,6 +278,12 @@ type bookMetadataDTO struct {
 	ISBNLock            bool         `json:"isbnLock"`
 	Links               []webLinkDTO `json:"links"`
 	LinksLock           bool         `json:"linksLock"`
+	Publisher           string       `json:"publisher,omitempty"`
+	PublisherLock       bool         `json:"publisherLock,omitempty"`
+	Language            string       `json:"language,omitempty"`
+	LanguageLock        bool         `json:"languageLock,omitempty"`
+	AgeRating           *int         `json:"ageRating,omitempty"`
+	AgeRatingLock       bool         `json:"ageRatingLock,omitempty"`
 	Created             string       `json:"created"`
 	LastModified        string       `json:"lastModified"`
 }
@@ -303,8 +309,32 @@ type bookDTO struct {
 	Oneshot          bool            `json:"oneshot"`
 }
 
+func lockFlag(locks map[string]bool, key string) bool {
+	return locks != nil && locks[key]
+}
+
+func authorsToDTO(in []model.Author) []authorDTO {
+	out := make([]authorDTO, 0, len(in))
+	for _, a := range in {
+		out = append(out, authorDTO{Name: a.Name, Role: a.Role})
+	}
+	return out
+}
+
+func nonNilStrings2(in []string) []string {
+	if in == nil {
+		return []string{}
+	}
+	return in
+}
+
 func bookToDTO(b *model.Book, p *model.Progress) bookDTO {
 	urlName := b.ArchivePath
+	var release *string
+	if b.ReleaseDate != "" {
+		r := b.ReleaseDate
+		release = &r
+	}
 	return bookDTO{
 		ID: b.ID, SeriesID: b.SeriesID, SeriesTitle: b.SeriesTitle, LibraryID: b.LibraryID,
 		Name: b.Name, URL: urlName, Number: int(math.Round(b.NumberSort)),
@@ -312,8 +342,17 @@ func bookToDTO(b *model.Book, p *model.Progress) bookDTO {
 		SizeBytes: b.SizeBytes, Size: formatBytes(b.SizeBytes),
 		Media: mediaDTO{Status: "READY", MediaType: b.MediaType, PagesCount: b.PageCount, Comment: "", MediaProfile: "DIVINA"},
 		Metadata: bookMetadataDTO{
-			Title: b.Title, Summary: "", Number: b.NumberText, NumberSort: b.NumberSort,
-			ReleaseDate: nil, Authors: []authorDTO{}, NotableEntities: []any{}, Tags: []string{}, ISBN: "", Links: []webLinkDTO{},
+			Title: b.Title, TitleLock: lockFlag(b.Locks, "title"),
+			Summary: b.Summary, SummaryLock: lockFlag(b.Locks, "summary"),
+			Number: b.NumberText, NumberLock: lockFlag(b.Locks, "number"),
+			NumberSort: b.NumberSort, NumberSortLock: lockFlag(b.Locks, "numberSort"),
+			ReleaseDate: release, ReleaseDateLock: lockFlag(b.Locks, "releaseDate"),
+			Authors: authorsToDTO(b.Authors), AuthorsLock: lockFlag(b.Locks, "authors"),
+			NotableEntities: []any{}, Tags: nonNilStrings2(b.Tags), TagsLock: lockFlag(b.Locks, "tags"),
+			ISBN: "", Links: []webLinkDTO{},
+			Publisher: b.Publisher, PublisherLock: lockFlag(b.Locks, "publisher"),
+			Language: b.Language, LanguageLock: lockFlag(b.Locks, "language"),
+			AgeRating: b.AgeRating, AgeRatingLock: lockFlag(b.Locks, "ageRating"),
 			Created: b.CreatedAt, LastModified: b.UpdatedAt,
 		},
 		ReadProgress: progressToDTO(p), Deleted: b.Deleted, FileHash: b.FileHash, Oneshot: false,
@@ -384,15 +423,30 @@ type seriesDTO struct {
 
 func seriesToDTO(sv *model.SeriesView, lastMod int64) seriesDTO {
 	total := sv.BooksCount
+	title := sv.Name
+	locks := sv.Locks
+	if locks != nil && locks["title"] {
+		title = sv.Name
+	}
 	return seriesDTO{
 		ID: sv.ID, LibraryID: sv.LibraryID, Name: sv.Name, URL: "",
 		Created: sv.CreatedAt, LastModified: sv.UpdatedAt, FileLastModified: fileTime(lastMod),
 		BooksCount: sv.BooksCount, BooksReadCount: sv.BooksReadCount, BooksUnreadCount: sv.BooksUnreadCount, BooksInProgressCount: sv.BooksInProgressCount,
 		Metadata: seriesMetadataDTO{
-			Status: sv.Status, Title: sv.Name, TitleSort: sv.TitleSort, Summary: sv.Summary,
-			ReadingDirection: sv.ReadingDirection, Publisher: sv.Publisher, AgeRating: nil,
-			Language: sv.Language, Genres: []string{}, Tags: []string{}, TotalBookCount: &total,
-			SharingLabels: []string{}, Links: []webLinkDTO{}, AlternateTitles: []any{},
+			Status: sv.Status, StatusLock: lockFlag(locks, "status"),
+			Title: title, TitleLock: lockFlag(locks, "title"),
+			TitleSort: sv.TitleSort, TitleSortLock: lockFlag(locks, "titleSort"),
+			Summary: sv.Summary, SummaryLock: lockFlag(locks, "summary"),
+			ReadingDirection: sv.ReadingDirection, ReadingDirectionLock: lockFlag(locks, "readingDirection"),
+			Publisher: sv.Publisher, PublisherLock: lockFlag(locks, "publisher"),
+			AgeRating: sv.AgeRating, AgeRatingLock: lockFlag(locks, "ageRating"),
+			Language: sv.Language, LanguageLock: lockFlag(locks, "language"),
+			Genres: nonNilStrings2(sv.Genres), GenresLock: lockFlag(locks, "genres"),
+			Tags: nonNilStrings2(sv.Tags), TagsLock: lockFlag(locks, "tags"),
+			TotalBookCount: &total, TotalBookCountLock: lockFlag(locks, "totalBookCount"),
+			SharingLabels: []string{}, SharingLabelsLock: lockFlag(locks, "sharingLabels"),
+			Links: []webLinkDTO{}, LinksLock: lockFlag(locks, "links"),
+			AlternateTitles: []any{}, AlternateTitlesLock: lockFlag(locks, "alternateTitles"),
 			Created: sv.CreatedAt, LastModified: sv.UpdatedAt,
 		},
 		BooksMetadata: booksMetadataAggDTO{Authors: []authorDTO{}, NotableEntities: []any{}, Tags: []string{}, ReleaseDate: nil, Summary: "", SummaryNumber: "", Created: sv.CreatedAt, LastModified: sv.UpdatedAt},

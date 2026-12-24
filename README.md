@@ -1,12 +1,14 @@
-# Komga Lite
+# Nook
 
-一个用 Go 写的、**与 Komga 协议兼容**的自托管漫画库服务，专门解决"漫画都放在压缩包里、压缩包内又有很多子文件夹"的问题：
+Nook 是一个用 Go 写的、**与 Komga 协议兼容**的自托管漫画库服务，专门解决"漫画都放在压缩包里、压缩包内又有很多子文件夹"的问题：
 
 - **压缩包里的每个子文件夹 = 一个可单独阅读的章节**，手机阅读器（Mihon / Tachiyomi 的 Komga 扩展、Panels 等）里能直接切换章节；
+- **元数据管理**：自动读取压缩包里的 `ComicInfo.xml`（标题、系列、作者、简介、出版社、标签、语言、发售日、阅读方向等），可在网页端编辑系列/章节元数据，支持字段级**锁定**（锁定后重新扫描或刷新元数据不会覆盖）；
+- **真正的维护操作**：`扫描`（增量）、`重新分析`（重新解析页面/尺寸）、`刷新元数据`（重新读取 ComicInfo）、`清空回收站`（永久清除已丢失章节记录）；
 - 完整的**账号系统**（多用户、管理员/普通用户、bcrypt 密码、网页会话、Basic Auth、API Key）；
 - 每用户独立的**阅读进度云端同步**（网页阅读器和手机阅读器共用一份进度，含 Tachiyomi 系列进度接口）；
 - 兼容 Komga 的 **REST API**（`/api/v1`、`/api/v2`）、**OPDS 1.2** 与内置 Web 阅读器；
-- 单二进制、纯 Go（不需要 CGO），自带嵌入式 Web UI，一个 `Dockerfile` 即可运行。
+- 单二进制、纯 Go（不需要 CGO），自带嵌入式 Web UI（含元数据编辑），一个 `Dockerfile` 即可运行。
 
 ---
 
@@ -55,10 +57,10 @@ docker compose up -d --build
 ### 方式二：docker run
 
 ```bash
-docker build -t komga-lite:latest .
+docker build -t nook:latest .
 
 docker run -d \
-  --name komga-lite \
+  --name nook \
   --restart unless-stopped \
   -p 25600:25600 \
   -v /你的/comics:/comics \
@@ -66,16 +68,16 @@ docker run -d \
   -e ADMIN_EMAIL=admin@example.com \
   -e ADMIN_PASSWORD=换成你的密码 \
   -e SCAN_ON_STARTUP=true \
-  komga-lite:latest
+  nook:latest
 ```
 
 Windows（PowerShell）把 `/你的/comics` 换成类似 `D:\Comics` 的绝对路径即可：
 
 ```powershell
-docker run -d --name komga-lite --restart unless-stopped -p 25600:25600 `
+docker run -d --name nook --restart unless-stopped -p 25600:25600 `
   -v "D:\Comics:/comics" -v "D:\KomgaData:/data" `
   -e ADMIN_EMAIL=admin@example.com -e ADMIN_PASSWORD=换成你的密码 `
-  komga-lite:latest
+  nook:latest
 ```
 
 启动后容器会自动：
@@ -94,7 +96,7 @@ docker run -d --name komga-lite --restart unless-stopped -p 25600:25600 `
 # 把 <owner>/<repo> 换成你的 GitHub 用户名小写 / 仓库名小写，如 ghcr.io/alice/komga:latest
 docker pull ghcr.io/<owner>/<repo>:latest
 
-docker run -d --name komga-lite --restart unless-stopped -p 25600:25600 \
+docker run -d --name nook --restart unless-stopped -p 25600:25600 \
   -v /你的/comics:/comics -v /你的/data:/data \
   -e ADMIN_EMAIL=admin@example.com -e ADMIN_PASSWORD=换成你的密码 \
   ghcr.io/<owner>/<repo>:latest
@@ -107,7 +109,7 @@ docker run -d --name komga-lite --restart unless-stopped -p 25600:25600 \
 需要 Go 1.26+：
 
 ```bash
-go run ./cmd/komga-lite -library-dir ./comics -data-dir ./data -admin-email admin@example.com -admin-password 你的密码 -scan-on-startup
+go run ./cmd/nook -library-dir ./comics -data-dir ./data -admin-email admin@example.com -admin-password 你的密码 -scan-on-startup
 # 打开 http://localhost:25600
 ```
 
@@ -212,6 +214,41 @@ vol1.cbz
 
 ---
 
+## 元数据、ComicInfo 与维护功能
+
+### 自动读取 ComicInfo.xml
+
+扫描压缩包时会自动查找 `ComicInfo.xml`（压缩包根目录或每个章节子目录内均可），导入以下字段到章节元数据：
+
+- `Title`（章节标题）、`Number`（章节号）、`Summary`（简介）、`Publisher`（出版社）
+- `Writer` / `Penciller` / `Inker` / `Colorist` / `Letterer` / `CoverArtist` / `Editor` / `Translator`（作者，带角色）
+- `Genre`、`Tags`（合并为标签）、`LanguageISO`（语言）、`Year`/`Month`/`Day`（发售日）
+- `Manga`（系列阅读方向：`YesAndRightToLeft` → 从右到左）
+
+单个系列第一话的简介/出版社/语言会在系列元数据为空时自动补全；没有 ComicInfo 的漫画照常使用压缩包/文件夹名和目录名作为标题。
+
+### 网页端编辑与字段锁
+
+- **系列详情页 → 编辑元数据**（管理员）：可修改标题、排序标题、连载状态、阅读方向、出版社、语言、年龄分级、题材、标签、简介；
+- **章节列表每一行右侧的铅笔按钮**（管理员）：可修改章节标题、章节号、排序号、出版社、语言、发售日、年龄分级、作者、标签、简介；
+- 保存时，被修改的字段会自动打上**锁**（`metadata_locks`），之后重扫、刷新 ComicInfo 或重新分析都不会覆盖该字段；未修改/未锁定的字段仍可继续从文件自动更新；
+- 系列编辑弹窗和章节编辑弹窗都带「**从 ComicInfo 刷新**」按钮，可立即重新读取压缩包里的元数据。
+
+### 维护操作（管理 → 资料库，或 API）
+
+| 操作 | 网页入口 | 作用 |
+| --- | --- | --- |
+| 扫描 | 管理 → 资料库 → 扫描 / 资料库页 | 增量扫描：新文件解析、变化文件重解析、消失文件软删除（进度保留） |
+| 刷新元数据 | 管理 → 资料库 → 刷新元数据 | 重新读取所有压缩包里的 `ComicInfo.xml`，只更新未锁定字段 |
+| 重新分析 | 管理 → 资料库 → 重新分析 | 强制重新打开每个压缩包，重建页面清单、图片尺寸、页数等 |
+| 清空回收站 | 管理 → 资料库 → 清空回收站 | **永久删除**已丢失章节的记录及其阅读进度，并删除没有任何章节的系列（不改动磁盘文件） |
+
+单本/单个系列也有对应接口（见下方 API 表）。对象不存在或压缩包损坏时返回明确错误信息；正常操作返回 `202`（与 Komga 的异步语义一致，Nook 在返回前同步完成操作）。
+
+> 从旧版 **Komga Lite** 升级：启动时会自动把 `data/komga.db` 重命名为 `data/nook.db` 并增量迁移表结构；章节/系列 ID 的生成盐值保持不变，已有阅读进度可以继续使用。
+
+---
+
 ## 首次登录
 
 网页地址：`http://localhost:25600`（或 `http://服务器IP:25600`）。
@@ -221,7 +258,7 @@ vol1.cbz
   - 若设置了 `ADMIN_PASSWORD`（至少 6 位），就是你设置的那个；
   - 若没设置（`docker-compose.yml` 默认留空），首次启动会生成随机密码：
     ```bash
-    docker logs komga-lite | grep -i admin
+    docker logs nook | grep -i admin
     # 或者直接查看挂载出来的文件：
     cat data/initial-admin-password.txt
     ```
@@ -302,7 +339,7 @@ curl -H "X-API-Key: kmg_你的密钥" http://127.0.0.1:25600/api/v1/series
 | --- | --- | --- | --- |
 | `PORT` | `-port` | `25600` | HTTP 监听端口 |
 | `HOST` | `-host` | 空（所有网卡） | 监听地址，如 `127.0.0.1` |
-| `DATA_DIR` | `-data-dir` | `./data`（镜像内 `/data`） | 数据库 `komga.db`、缩略图缓存 `thumbnails/`、`initial-admin-password.txt` |
+| `DATA_DIR` | `-data-dir` | `./data`（镜像内 `/data`） | 数据库 `nook.db`（升级时自动从旧 `komga.db` 迁移）、缩略图缓存 `thumbnails/`、`initial-admin-password.txt` |
 | `LIBRARY_DIR` | `-library-dir` | 空（镜像内 `/comics`） | 漫画根目录；配合 `AUTO_LIBRARY` 自动建库 |
 | `LIBRARY_NAME` | `-library-name` | `漫画库` | 自动创建的资料库名称 |
 | `AUTO_LIBRARY` | `-auto-library` | `LIBRARY_DIR` 非空时为 `true` | 若没有 root 为 `LIBRARY_DIR` 的资料库则自动创建 |
@@ -310,7 +347,7 @@ curl -H "X-API-Key: kmg_你的密钥" http://127.0.0.1:25600/api/v1/series
 | `ADMIN_PASSWORD` | `-admin-password` | 空（自动生成随机密码写入 `DATA_DIR/initial-admin-password.txt`） | 初始管理员密码，至少 6 位 |
 | `SCAN_ON_STARTUP` | `-scan-on-startup` | `false`（镜像内 `true`） | 启动后后台扫描所有资料库 |
 | `SCAN_INTERVAL_MINUTES` | `-scan-interval-minutes` | `0`（关闭） | 定时重扫间隔（分钟），启动 5 秒后先扫一次再周期执行 |
-| `SERVER_NAME` | — | `Komga Lite` | `/api/v1/server/info` 与页面显示的服务器名 |
+| `SERVER_NAME` | — | `Nook` | `/api/v1/server/info` 与页面显示的服务器名 |
 | `TZ` | — | `Asia/Shanghai`（镜像内） | 时区 |
 
 > 修改 `ADMIN_EMAIL` / `ADMIN_PASSWORD` 只对"全新数据库"生效；已有用户后请用网页或 API 改密。
@@ -320,7 +357,7 @@ curl -H "X-API-Key: kmg_你的密钥" http://127.0.0.1:25600/api/v1/series
 
 只需备份挂载出来的 `data/` 目录：
 
-- `data/komga.db`（及运行时的 `-wal`/`-shm`）：用户、资料库、系列/书籍、页面信息、阅读进度、书单、集合、API 密钥哈希；
+- `data/nook.db`（及运行时的 `-wal`/`-shm`）：用户、资料库、系列/书籍、元数据及锁定、页面信息、阅读进度、书单、集合、API 密钥哈希；
 - `data/thumbnails/`：可再生的缩略图缓存（删掉会自动重建，变慢一点而已）。
 
 > 容器默认以 root 运行，这样无论宿主机挂载目录属于哪个用户都能正常读写 `/data` 和 `/comics`。若你想指定运行用户，可在 `docker run` 加 `--user UID:GID`（需保证该用户对两个挂载目录有读写权限）。
@@ -329,7 +366,7 @@ curl -H "X-API-Key: kmg_你的密钥" http://127.0.0.1:25600/api/v1/series
 
 ## API 与协议兼容范围
 
-以下端点已实现并通过端到端测试（`internal/api/api_test.go`）。未列出的原版端点/字段（如系列元数据编辑、外部文件导入、Kobo 同步、OAuth 第三方登录、细粒度库共享/年龄分级过滤）未实现；`analyze`、`metadata/refresh`、`empty-trash` 接受请求并返回 `202`，但不做额外动作（无需人工触发分析）。
+以下端点已实现并通过端到端测试（`internal/api/api_test.go`、`internal/api/metadata_test.go`）。已覆盖核心漫画库管理能力：扫描/分析、元数据读写与锁定、阅读进度、书单/集合、用户与 API 密钥、OPDS 1.2。未列出的原版端点/能力（如外部文件导入、Kobo / KOReader 同步、OAuth 第三方登录、细粒度库共享/年龄分级过滤、EPUB/PDF 书库、WebSocket 实时推送）未实现。`analyze`、`metadata/refresh`、`empty-trash` 会真正执行对应操作（返回 `202`）。
 
 ### 认证与账号
 
@@ -358,10 +395,14 @@ curl -H "X-API-Key: kmg_你的密钥" http://127.0.0.1:25600/api/v1/series
 | `GET/POST` | `/api/v1/libraries` | 列表（非管理员不返回 `root`）/ 新建 |
 | `GET/PATCH/PUT/DELETE` | `/api/v1/libraries/{id}` | 详情 / 修改 / 删除 |
 | `POST` | `/api/v1/libraries/{id}/scan` | 同步扫描并返回 `ScanResult`（页面数、新书数、移除数、耗时、警告） |
-| `POST` | `/api/v1/libraries/{id}/{analyze,metadata/refresh,empty-trash}` | `202` |
+| `POST` | `/api/v1/libraries/{id}/analyze` | 强制重新解析该库所有压缩包（页面/尺寸/页数），`202`（管理员） |
+| `POST` | `/api/v1/libraries/{id}/metadata/refresh` | 重新读取所有压缩包内的 `ComicInfo.xml`，更新未锁定字段，`202`（管理员） |
+| `POST` | `/api/v1/libraries/{id}/empty-trash` | 永久删除软删除章节记录及空系列，`202`（管理员） |
 | `GET/POST` | `/api/v1/series`、`/api/v1/series/list` | 系列列表：`search`、`library_id`、`read_status`、`status`、`sort`、分页 |
 | `GET` | `/api/v1/series/{latest,new,updated}` | 最新/新增/更新系列 |
 | `GET` | `/api/v1/series/{id}` | 系列详情（含 `booksCount/booksReadCount/booksInProgressCount/booksUnreadCount`、`booksMetadata`） |
+| `GET/PATCH` | `/api/v1/series/{id}/metadata` | 读取 / 修改系列元数据（标题、排序标题、状态、简介、阅读方向、出版社、年龄分级、语言、题材、标签，含字段锁）（PATCH 需管理员） |
+| `POST` | `/api/v1/series/{id}/analyze`、`/metadata/refresh` | 重新分析系列压缩包 / 刷新系列内 ComicInfo 元数据，`202`（管理员） |
 | `GET` | `/api/v1/series/{id}/thumbnail` | 系列封面（JPEG） |
 | `GET` | `/api/v1/series/{id}/books` | 系列下的章节列表（即拆出来的子文件夹） |
 | `POST/DELETE` | `/api/v1/series/{id}/read-progress` | 整个系列标已读 / 标未读 |
@@ -370,6 +411,8 @@ curl -H "X-API-Key: kmg_你的密钥" http://127.0.0.1:25600/api/v1/series
 | `GET` | `/api/v1/books`、`/api/v1/books/latest`、`/api/v1/books/ondeck` | 书籍列表（`search/library_id/read_status/series_id/sort` 等）/ 最新 / 在读 |
 | `POST` | `/api/v1/books/list` | 批量取书籍（按 ID） |
 | `GET` | `/api/v1/books/{id}`、`/previous`、`/next` | 单本详情 / 同系列上一话、下一话 |
+| `GET/PATCH` | `/api/v1/books/{id}/metadata` | 读取 / 修改章节元数据（标题、简介、章节号、排序号、发售日、作者、标签、出版社、语言、年龄分级，含字段锁）（PATCH 需管理员） |
+| `POST` | `/api/v1/books/{id}/analyze`、`/metadata/refresh` | 重新分析所在压缩包 / 刷新该章节 ComicInfo 元数据，`202`（管理员） |
 | `GET` | `/api/v1/books/{id}/pages` | 页面列表（`number/fileName/mediaType/width/height/sizeBytes`） |
 | `GET` | `/api/v1/books/{id}/pages/{pageNumber}` | 页面图片（支持 `?zero_based=true`、`ETag`/`If-None-Match` 304、`Content-Disposition`） |
 | `GET` | `/api/v1/books/{id}/pages/{pageNumber}/thumbnail` | 单页原图/缩略图（同页面接口） |
@@ -426,7 +469,7 @@ CBR 由纯 Go 解码器读取。非固实 RAR 通常很快；固实（solid）RA
 **手机连接失败？**
 - 先用手机浏览器打开 `http://服务器IP:25600/api/v1/health`，应返回 `{"status":"UP"}`；打不开说明是网络/防火墙/端口映射问题；
 - 地址不要带末尾 `/`，也不要带 `/api`；
-- 确认账号是普通用户或管理员（都可以登录），密码正确；如果忘了密码，管理员可在网页"管理 → 用户"重置；若管理员自己忘了密码且没有其他管理员，只能删除 `data/komga.db` 重新初始化（会丢失进度与账号）；
+- 确认账号是普通用户或管理员（都可以登录），密码正确；如果忘了密码，管理员可在网页"管理 → 用户"重置；若管理员自己忘了密码且没有其他管理员，只能删除 `data/nook.db` 重新初始化（会丢失进度与账号）；
 - 在浏览器里能打开、仅 Mihon 报 401：检查是否把邮箱填成了用户名，或密码里包含空格。
 
 **非管理员看不到资料库的 root？**
@@ -484,8 +527,8 @@ echo <你的PAT> | docker login ghcr.io -u <GitHub用户名> --password-stdin
 
 ```yaml
 services:
-  komga-lite:
-    image: ghcr.io/alice/komga:latest
+  nook:
+    image: ghcr.io/alice/nook:latest
     restart: unless-stopped
     ports:
       - "25600:25600"
@@ -503,7 +546,7 @@ services:
 # 仓库里只应有源码与配置；data/、comics/、*.db 等已被 .gitignore 忽略
 git init
 git add .
-git commit -m "Initial commit: Komga Lite"
+git commit -m "Initial commit: Nook"
 git branch -M main
 git remote add origin https://github.com/<你>/<仓库>.git
 git push -u origin main
@@ -528,21 +571,22 @@ go vet ./...
 go test ./...
 
 # 交叉编译 Linux 静态二进制（Docker 里做的事）
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o komga-lite ./cmd/komga-lite
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o nook ./cmd/nook
 ```
 
 目录结构：
 
 ```
 .github/workflows/docker-publish.yml  手动触发：测试 → 构建多平台镜像 → 推送 GHCR
-cmd/komga-lite/        入口（flag/env 解析、初始化管理员、优雅退出）
+cmd/nook/              入口（flag/env 解析、初始化管理员、优雅退出）
 internal/archive/      ZIP/CBZ、RAR/CBR 读取，GBK 文件名修复，自然排序与编号解析
+internal/comicinfo/    ComicInfo.xml 解析（标题/作者/简介/标签/出版社/语言/发售日/阅读方向）
 internal/scanner/      扫描目录、将压缩包按图片目录切成章节、增量复用与软删除
-internal/store/        SQLite（modernc.org/sqlite，纯 Go），事务化 ApplyScan，进度/用户/书单/集合
+internal/store/        SQLite（modernc.org/sqlite，纯 Go），事务化扫描/分析落库、字段锁、进度/用户/书单/集合
 internal/model/        领域模型与 ID 生成（确定性 base32 ID）
 internal/imageutil/    缩略图（2:3 裁切、JPEG）与占位封面生成
-internal/api/          Komga REST v1/v2、鉴权中间件、OPDS 1.2、端到端测试
-internal/web/          go:embed 的 Web UI（原生 JS/CSS，无构建）
+internal/api/          Komga REST v1/v2、元数据编辑与维护接口、鉴权中间件、OPDS 1.2、端到端测试
+internal/web/          go:embed 的 Web UI（原生 JS/CSS，无构建，含元数据编辑弹窗）
 ```
 
 主要依赖：`modernc.org/sqlite`、`golang.org/x/crypto`（bcrypt）、`golang.org/x/image`（webp 解码、缩放）、`golang.org/x/text`（GB18030）、`github.com/nwaples/rardecode/v2`（RAR）。

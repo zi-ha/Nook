@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	"komga-lite/internal/model"
+	"nook/internal/model"
 )
 
 const (
@@ -145,7 +145,7 @@ func (s *Server) handleOPDSCatalog(w http.ResponseWriter, r *http.Request) {
 		opdsLink("start", base+"/opds/v1.2/catalog", "application/atom+xml;profile=opds-catalog;kind=navigation", "Home"),
 		opdsLink("search", base+"/opds/v1.2/search", "application/opensearchdescription+xml", "Search"),
 	}
-	opdsFeed(w, "urn:komga:catalog", "Komga Lite · 漫画库", base+"/opds/v1.2/catalog", links, entries)
+	opdsFeed(w, "urn:komga:catalog", "Nook · 漫画库", base+"/opds/v1.2/catalog", links, entries)
 }
 
 func (s *Server) handleOPDSSearchDescription(w http.ResponseWriter, r *http.Request) {
@@ -153,7 +153,7 @@ func (s *Server) handleOPDSSearchDescription(w http.ResponseWriter, r *http.Requ
 	w.Header().Set("Content-Type", "application/opensearchdescription+xml;charset=UTF-8")
 	fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>
 <OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/">
-<ShortName>Komga Lite</ShortName>
+<ShortName>Nook</ShortName>
 <Description>Search series</Description>
 <InputEncoding>UTF-8</InputEncoding>
 <Url type="application/atom+xml;profile=opds-catalog;kind=navigation" template="%s/opds/v1.2/series?search={searchTerms}"/>

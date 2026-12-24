@@ -1,4 +1,4 @@
-module komga-lite
+module nook
 
 go 1.26.0
 

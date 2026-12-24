@@ -19,9 +19,9 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
-	"komga-lite/internal/api"
-	"komga-lite/internal/scanner"
-	"komga-lite/internal/store"
+	"nook/internal/api"
+	"nook/internal/scanner"
+	"nook/internal/store"
 )
 
 type testEnv struct {
@@ -207,9 +207,18 @@ type seriesT struct {
 	BooksInProgressCount int    `json:"booksInProgressCount"`
 	FileLastModified     string `json:"fileLastModified"`
 	Metadata             struct {
-		Title          string `json:"title"`
-		TitleSort      string `json:"titleSort"`
-		TotalBookCount *int   `json:"totalBookCount"`
+		Title            string   `json:"title"`
+		TitleSort        string   `json:"titleSort"`
+		TitleLock        bool     `json:"titleLock"`
+		Status           string   `json:"status"`
+		Summary          string   `json:"summary"`
+		Publisher        string   `json:"publisher"`
+		Language         string   `json:"language"`
+		ReadingDirection string   `json:"readingDirection"`
+		Genres           []string `json:"genres"`
+		Tags             []string `json:"tags"`
+		AgeRating        *int     `json:"ageRating"`
+		TotalBookCount   *int     `json:"totalBookCount"`
 	} `json:"metadata"`
 	BooksMetadata struct {
 		Created      string `json:"created"`

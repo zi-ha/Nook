@@ -7,8 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"komga-lite/internal/model"
-	"komga-lite/internal/store"
+	"nook/internal/model"
+	"nook/internal/store"
 )
 
 func (s *Server) handleListLibraries(w http.ResponseWriter, r *http.Request) {

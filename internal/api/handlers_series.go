@@ -4,8 +4,8 @@ import (
 	"net/http"
 	"strings"
 
-	"komga-lite/internal/model"
-	"komga-lite/internal/store"
+	"nook/internal/model"
+	"nook/internal/store"
 )
 
 func matchesSearch(search string, fields ...string) bool {

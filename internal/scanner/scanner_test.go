@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"komga-lite/internal/model"
-	"komga-lite/internal/store"
+	"nook/internal/model"
+	"nook/internal/store"
 )
 
 func pngBytes(w, h int, c color.RGBA) []byte {

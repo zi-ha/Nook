@@ -3,7 +3,7 @@ package api
 import (
 	"net/http"
 
-	"komga-lite/internal/model"
+	"nook/internal/model"
 )
 
 func readListToDTO(r *model.ReadList) map[string]any {

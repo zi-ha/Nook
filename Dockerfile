@@ -13,13 +13,13 @@ ARG VERSION=0.1.0
 RUN CGO_ENABLED=0 GOOS=linux go build \
       -trimpath \
       -ldflags "-s -w -X main.version=${VERSION}" \
-      -o /out/komga-lite ./cmd/komga-lite
+      -o /out/nook ./cmd/nook
 
 # ---------- 运行阶段 ----------
 FROM alpine:3.22
 RUN apk add --no-cache ca-certificates tzdata
 
-COPY --from=build /out/komga-lite /usr/local/bin/komga-lite
+COPY --from=build /out/nook /usr/local/bin/nook
 
 ENV PORT=25600 \
     HOST= \
@@ -39,4 +39,4 @@ EXPOSE 25600
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
   CMD wget -q -O /dev/null http://127.0.0.1:25600/api/v1/health || exit 1
 
-ENTRYPOINT ["komga-lite"]
+ENTRYPOINT ["nook"]

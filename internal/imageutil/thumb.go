@@ -19,7 +19,7 @@ import (
 	"golang.org/x/image/math/fixed"
 	_ "golang.org/x/image/webp"
 
-	"komga-lite/internal/archive"
+	"nook/internal/archive"
 )
 
 const (

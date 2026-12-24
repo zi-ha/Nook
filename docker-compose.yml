@@ -1,11 +1,11 @@
 services:
-  komga-lite:
+  nook:
     build:
       context: .
       args:
         VERSION: "0.1.0"
-    image: komga-lite:latest
-    container_name: komga-lite
+    image: nook:latest
+    container_name: nook
     restart: unless-stopped
     ports:
       - "25600:25600"

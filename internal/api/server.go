@@ -17,10 +17,10 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
-	"komga-lite/internal/model"
-	"komga-lite/internal/scanner"
-	"komga-lite/internal/store"
-	"komga-lite/internal/web"
+	"nook/internal/model"
+	"nook/internal/scanner"
+	"nook/internal/store"
+	"nook/internal/web"
 )
 
 type Config struct {
@@ -48,7 +48,7 @@ func New(st *store.Store, sc *scanner.Scanner, cfg Config) *Server {
 		cfg.Version = "0.1.0"
 	}
 	if cfg.ServerName == "" {
-		cfg.ServerName = "Komga Lite"
+		cfg.ServerName = "Nook"
 	}
 	return &Server{cfg: cfg, store: st, scanner: sc, thumbDir: thumbDir, scanEvery: cfg.ScanInterval}
 }
@@ -171,9 +171,9 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/v1/libraries/{id}", s.handleUpdateLibrary)
 	mux.HandleFunc("DELETE /api/v1/libraries/{id}", s.handleDeleteLibrary)
 	mux.HandleFunc("POST /api/v1/libraries/{id}/scan", s.handleScanLibrary)
-	mux.HandleFunc("POST /api/v1/libraries/{id}/analyze", s.handleNoContentAccepted)
-	mux.HandleFunc("POST /api/v1/libraries/{id}/metadata/refresh", s.handleNoContentAccepted)
-	mux.HandleFunc("POST /api/v1/libraries/{id}/empty-trash", s.handleNoContentAccepted)
+	mux.HandleFunc("POST /api/v1/libraries/{id}/analyze", s.handleAnalyzeLibrary)
+	mux.HandleFunc("POST /api/v1/libraries/{id}/metadata/refresh", s.handleRefreshLibraryMetadata)
+	mux.HandleFunc("POST /api/v1/libraries/{id}/empty-trash", s.handleEmptyTrash)
 
 	// Series.
 	mux.HandleFunc("GET /api/v1/series", s.handleListSeries)
@@ -191,6 +191,10 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/series/{id}/read-progress/tachiyomi", s.handleSeriesProgressTachiyomiV1)
 	mux.HandleFunc("PUT /api/v1/series/{id}/read-progress/tachiyomi", s.handleSeriesProgressTachiyomiV1Update)
 	mux.HandleFunc("GET /api/v1/series/{id}/collections", s.handleSeriesCollections)
+	mux.HandleFunc("GET /api/v1/series/{id}/metadata", s.handleGetSeriesMetadata)
+	mux.HandleFunc("PATCH /api/v1/series/{id}/metadata", s.handlePatchSeriesMetadata)
+	mux.HandleFunc("POST /api/v1/series/{id}/analyze", s.handleAnalyzeSeries)
+	mux.HandleFunc("POST /api/v1/series/{id}/metadata/refresh", s.handleRefreshSeriesMetadata)
 
 	// Books.
 	mux.HandleFunc("GET /api/v1/books", s.handleListBooks)
@@ -209,8 +213,10 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/books/{id}/read-progress", s.handleGetBookProgress)
 	mux.HandleFunc("PATCH /api/v1/books/{id}/read-progress", s.handleSetBookProgress)
 	mux.HandleFunc("DELETE /api/v1/books/{id}/read-progress", s.handleDeleteBookProgress)
-	mux.HandleFunc("POST /api/v1/books/{id}/analyze", s.handleNoContentAccepted)
-	mux.HandleFunc("POST /api/v1/books/{id}/metadata/refresh", s.handleNoContentAccepted)
+	mux.HandleFunc("GET /api/v1/books/{id}/metadata", s.handleGetBookMetadata)
+	mux.HandleFunc("PATCH /api/v1/books/{id}/metadata", s.handlePatchBookMetadata)
+	mux.HandleFunc("POST /api/v1/books/{id}/analyze", s.handleAnalyzeBook)
+	mux.HandleFunc("POST /api/v1/books/{id}/metadata/refresh", s.handleRefreshBookMetadata)
 
 	// Read lists.
 	mux.HandleFunc("GET /api/v1/readlists", s.handleListReadLists)

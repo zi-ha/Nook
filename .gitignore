@@ -5,7 +5,7 @@
 *.db-shm
 *.db-wal
 *.exe
-/komga-lite
+/nook
 initial-admin-password.txt
 
 # 本地工具/工作区

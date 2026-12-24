@@ -1,18 +1,20 @@
-// Package store implements SQLite persistence for Komga Lite.
+// Package store implements SQLite persistence for Nook.
 package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
 
-	"komga-lite/internal/model"
+	"nook/internal/model"
 )
 
 var (
@@ -98,6 +100,10 @@ CREATE TABLE IF NOT EXISTS series (
   status TEXT NOT NULL DEFAULT 'ONGOING',
   language TEXT NOT NULL DEFAULT '',
   reading_direction TEXT NOT NULL DEFAULT 'LEFT_TO_RIGHT',
+  genres TEXT NOT NULL DEFAULT '[]',
+  tags TEXT NOT NULL DEFAULT '[]',
+  age_rating INTEGER,
+  metadata_locks TEXT NOT NULL DEFAULT '{}',
   file_mtime INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
@@ -120,6 +126,14 @@ CREATE TABLE IF NOT EXISTS books (
   media_type TEXT NOT NULL,
   file_mtime INTEGER NOT NULL,
   file_hash TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL DEFAULT '',
+  publisher TEXT NOT NULL DEFAULT '',
+  language TEXT NOT NULL DEFAULT '',
+  release_date TEXT NOT NULL DEFAULT '',
+  tags TEXT NOT NULL DEFAULT '[]',
+  authors TEXT NOT NULL DEFAULT '[]',
+  age_rating INTEGER,
+  metadata_locks TEXT NOT NULL DEFAULT '{}',
   deleted INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
@@ -185,7 +199,133 @@ func (s *Store) migrate() error {
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
+	// Incremental migrations for databases created before metadata support.
+	columns := []struct{ table, name, ddl string }{
+		{"series", "genres", "TEXT NOT NULL DEFAULT '[]'"},
+		{"series", "tags", "TEXT NOT NULL DEFAULT '[]'"},
+		{"series", "age_rating", "INTEGER"},
+		{"series", "metadata_locks", "TEXT NOT NULL DEFAULT '{}'"},
+		{"books", "summary", "TEXT NOT NULL DEFAULT ''"},
+		{"books", "publisher", "TEXT NOT NULL DEFAULT ''"},
+		{"books", "language", "TEXT NOT NULL DEFAULT ''"},
+		{"books", "release_date", "TEXT NOT NULL DEFAULT ''"},
+		{"books", "tags", "TEXT NOT NULL DEFAULT '[]'"},
+		{"books", "authors", "TEXT NOT NULL DEFAULT '[]'"},
+		{"books", "age_rating", "INTEGER"},
+		{"books", "metadata_locks", "TEXT NOT NULL DEFAULT '{}'"},
+	}
+	for _, c := range columns {
+		exists, err := s.hasColumn(c.table, c.name)
+		if err != nil {
+			return fmt.Errorf("migrate %s.%s: %w", c.table, c.name, err)
+		}
+		if !exists {
+			if _, err := s.db.Exec("ALTER TABLE " + c.table + " ADD COLUMN " + c.name + " " + c.ddl); err != nil {
+				return fmt.Errorf("migrate %s.%s: %w", c.table, c.name, err)
+			}
+		}
+	}
 	return nil
+}
+
+func (s *Store) hasColumn(table, column string) (bool, error) {
+	rows, err := s.db.Query("PRAGMA table_info(" + table + ")")
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notnull int
+		var dflt any
+		var pk int
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if strings.EqualFold(name, column) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+func encodeStrings(v []string) string {
+	if len(v) == 0 {
+		return "[]"
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
+}
+
+func decodeStrings(s string) []string {
+	var out []string
+	if strings.TrimSpace(s) == "" || json.Unmarshal([]byte(s), &out) != nil {
+		return []string{}
+	}
+	if out == nil {
+		return []string{}
+	}
+	return out
+}
+
+func encodeAuthors(v []model.Author) string {
+	if len(v) == 0 {
+		return "[]"
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
+}
+
+func decodeAuthors(s string) []model.Author {
+	var out []model.Author
+	if strings.TrimSpace(s) == "" || json.Unmarshal([]byte(s), &out) != nil {
+		return []model.Author{}
+	}
+	if out == nil {
+		return []model.Author{}
+	}
+	return out
+}
+
+func encodeLocks(v map[string]bool) string {
+	if len(v) == 0 {
+		return "{}"
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
+}
+
+func decodeLocks(s string) map[string]bool {
+	out := map[string]bool{}
+	if strings.TrimSpace(s) == "" || json.Unmarshal([]byte(s), &out) != nil || out == nil {
+		return map[string]bool{}
+	}
+	return out
+}
+
+func intPtrArg(p *int) any {
+	if p == nil {
+		return nil
+	}
+	return *p
+}
+
+func intPtrFromNull(n sql.NullInt64) *int {
+	if !n.Valid {
+		return nil
+	}
+	v := int(n.Int64)
+	return &v
 }
 
 func joinRoles(roles []string) string {
@@ -533,13 +673,20 @@ func (s *Store) TouchLibraryScan(id string) error {
 
 // --- series & books ---
 
-const seriesCols = `id, library_id, path_key, name, title_sort, summary, publisher, status, language, reading_direction, file_mtime, created_at, updated_at`
+const seriesCols = `id, library_id, path_key, name, title_sort, summary, publisher, status, language, reading_direction, genres, tags, age_rating, metadata_locks, file_mtime, created_at, updated_at`
 
 func scanSeries(sc interface{ Scan(...any) error }) (*model.Series, error) {
 	var x model.Series
-	if err := sc.Scan(&x.ID, &x.LibraryID, &x.PathKey, &x.Name, &x.TitleSort, &x.Summary, &x.Publisher, &x.Status, &x.Language, &x.ReadingDirection, &x.FileMtime, &x.CreatedAt, &x.UpdatedAt); err != nil {
+	var genres, tags, locks string
+	var age sql.NullInt64
+	if err := sc.Scan(&x.ID, &x.LibraryID, &x.PathKey, &x.Name, &x.TitleSort, &x.Summary, &x.Publisher, &x.Status, &x.Language, &x.ReadingDirection,
+		&genres, &tags, &age, &locks, &x.FileMtime, &x.CreatedAt, &x.UpdatedAt); err != nil {
 		return nil, err
 	}
+	x.Genres = decodeStrings(genres)
+	x.Tags = decodeStrings(tags)
+	x.AgeRating = intPtrFromNull(age)
+	x.Locks = decodeLocks(locks)
 	return &x, nil
 }
 
@@ -578,16 +725,24 @@ func (s *Store) ListSeries(libraryID string) ([]*model.Series, error) {
 
 const bookCols = `b.id, b.series_id, b.library_id, b.scan_key, b.archive_path, b.archive_name, b.chapter_path,
 	b.name, b.title, b.number_text, b.number_sort, b.page_count, b.size_bytes, b.media_type, b.file_mtime, b.file_hash,
+	b.summary, b.publisher, b.language, b.release_date, b.tags, b.authors, b.age_rating, b.metadata_locks,
 	b.deleted, b.created_at, b.updated_at, COALESCE(s.name,'')`
 
 func scanBook(sc interface{ Scan(...any) error }) (*model.Book, error) {
 	var b model.Book
+	var tags, authors, locks string
+	var age sql.NullInt64
 	var deleted int
 	if err := sc.Scan(&b.ID, &b.SeriesID, &b.LibraryID, &b.ScanKey, &b.ArchivePath, &b.ArchiveName, &b.ChapterPath,
 		&b.Name, &b.Title, &b.NumberText, &b.NumberSort, &b.PageCount, &b.SizeBytes, &b.MediaType, &b.FileMtime, &b.FileHash,
+		&b.Summary, &b.Publisher, &b.Language, &b.ReleaseDate, &tags, &authors, &age, &locks,
 		&deleted, &b.CreatedAt, &b.UpdatedAt, &b.SeriesTitle); err != nil {
 		return nil, err
 	}
+	b.Tags = decodeStrings(tags)
+	b.Authors = decodeAuthors(authors)
+	b.AgeRating = intPtrFromNull(age)
+	b.Locks = decodeLocks(locks)
 	b.Deleted = deleted != 0
 	return &b, nil
 }
@@ -747,7 +902,7 @@ func (s *Store) DeleteSeriesProgress(userID, seriesID string) error {
 
 // ApplyScan reconciles scan candidates with the database in a single transaction.
 // Books no longer discovered are soft-deleted so their read progress can be
-// restored if the file returns.
+// restored if the file returns. Locked metadata fields are never overwritten.
 func (s *Store) ApplyScan(libraryID string, scanned []model.ScannedSeries, warnings []string) (model.ScanResult, error) {
 	res := model.ScanResult{Warnings: warnings}
 	now := Now()
@@ -757,7 +912,6 @@ func (s *Store) ApplyScan(libraryID string, scanned []model.ScannedSeries, warni
 	}
 	defer tx.Rollback()
 
-	// Existing rows.
 	existingSeries := map[string]*model.Series{}
 	rows, err := tx.Query(`SELECT `+seriesCols+` FROM series WHERE library_id=?`, libraryID)
 	if err != nil {
@@ -773,31 +927,18 @@ func (s *Store) ApplyScan(libraryID string, scanned []model.ScannedSeries, warni
 	}
 	rows.Close()
 
-	type exBook struct {
-		id, seriesID         string
-		fileMtime, sizeBytes int64
-		pageCount            int
-		name, title, number  string
-		numberSort           float64
-		mediaType, fileHash  string
-		archivePath, chapter string
-		updatedAt            string
-		deleted              bool
-	}
-	existingBooks := map[string]*exBook{}
-	rows, err = tx.Query(`SELECT id, series_id, archive_path, chapter_path, name, title, number_text, number_sort, page_count, size_bytes, file_mtime, media_type, file_hash, deleted, updated_at FROM books WHERE library_id=?`, libraryID)
+	existingBooks := map[string]*model.Book{}
+	rows, err = tx.Query(`SELECT `+bookCols+` FROM books b JOIN series s ON s.id=b.series_id WHERE b.library_id=?`, libraryID)
 	if err != nil {
 		return res, err
 	}
 	for rows.Next() {
-		var b exBook
-		var del int
-		if err := rows.Scan(&b.id, &b.seriesID, &b.archivePath, &b.chapter, &b.name, &b.title, &b.number, &b.numberSort, &b.pageCount, &b.sizeBytes, &b.fileMtime, &b.mediaType, &b.fileHash, &del, &b.updatedAt); err != nil {
+		b, err := scanBook(rows)
+		if err != nil {
 			rows.Close()
 			return res, err
 		}
-		b.deleted = del != 0
-		existingBooks[b.id] = &b
+		existingBooks[b.ID] = b
 	}
 	rows.Close()
 
@@ -808,17 +949,29 @@ func (s *Store) ApplyScan(libraryID string, scanned []model.ScannedSeries, warni
 	for _, ss := range scanned {
 		seenSeries[ss.ID] = true
 		res.Series++
-		prev, existed := existingSeries[ss.ID]
-		created := now
-		updated := now
+		prevS, existed := existingSeries[ss.ID]
+		var first model.ScannedBook
+		if len(ss.Books) > 0 {
+			first = ss.Books[0]
+		}
+		target := mergeSeriesScan(prevS, ss, &first)
+		target.ID = ss.ID
+		target.LibraryID = libraryID
+		target.PathKey = ss.PathKey
+		if maxMtime(ss.Books) > target.FileMtime {
+			target.FileMtime = maxMtime(ss.Books)
+		}
+		createdAt, updatedAt := now, now
+		seriesChanged := !existed
 		if existed {
-			created = prev.CreatedAt
-			updated = prev.UpdatedAt
+			createdAt = prevS.CreatedAt
+			updatedAt = prevS.UpdatedAt
+			if seriesDiff(prevS, target) {
+				seriesChanged = true
+			}
 		} else {
 			res.NewSeries++
 		}
-		// Any book-level change marks the series as updated.
-		seriesChanged := !existed
 		for _, sb := range ss.Books {
 			res.Books++
 			seenBooks[sb.ID] = true
@@ -828,63 +981,48 @@ func (s *Store) ApplyScan(libraryID string, scanned []model.ScannedSeries, warni
 				seriesChanged = true
 				continue
 			}
-			if old.deleted || old.fileMtime != sb.FileMtime || old.sizeBytes != sb.SizeBytes || old.pageCount != sb.PageCount ||
-				old.name != sb.Name || old.title != sb.Title || old.number != sb.NumberText || old.numberSort != sb.NumberSort ||
-				old.seriesID != ss.ID || old.archivePath != sb.ArchivePath {
+			merged := mergeBookScan(old, sb)
+			if old.Deleted || bookDiff(old, merged) || old.SeriesID != ss.ID {
 				seriesChanged = true
 			}
 		}
 		if seriesChanged {
-			updated = now
+			if existed {
+				updatedAt = now
+			}
 			changedSeries[ss.ID] = true
 		}
-		if _, err := tx.Exec(`INSERT INTO series (id,library_id,path_key,name,title_sort,summary,publisher,status,language,reading_direction,file_mtime,created_at,updated_at)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+		if _, err := tx.Exec(`INSERT INTO series (id,library_id,path_key,name,title_sort,summary,publisher,status,language,reading_direction,genres,tags,age_rating,metadata_locks,file_mtime,created_at,updated_at)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 			ON CONFLICT(id) DO UPDATE SET library_id=excluded.library_id, path_key=excluded.path_key, name=excluded.name,
 			  title_sort=excluded.title_sort, summary=excluded.summary, publisher=excluded.publisher, status=excluded.status,
-			  language=excluded.language, reading_direction=excluded.reading_direction, file_mtime=excluded.file_mtime, updated_at=excluded.updated_at`,
-			ss.ID, libraryID, ss.PathKey, ss.Name, strings.ToLower(ss.Name), ss.Summary, ss.Publisher, ss.Status, ss.Language, "LEFT_TO_RIGHT", ss.FileMtime, created, updated); err != nil {
+			  language=excluded.language, reading_direction=excluded.reading_direction, genres=excluded.genres, tags=excluded.tags,
+			  age_rating=excluded.age_rating, metadata_locks=excluded.metadata_locks, file_mtime=excluded.file_mtime, updated_at=excluded.updated_at`,
+			target.ID, libraryID, ss.PathKey, target.Name, target.TitleSort, target.Summary, target.Publisher, target.Status, target.Language,
+			target.ReadingDirection, encodeStrings(target.Genres), encodeStrings(target.Tags), intPtrArg(target.AgeRating), encodeLocks(target.Locks),
+			target.FileMtime, createdAt, updatedAt); err != nil {
 			return res, err
 		}
 
 		for _, sb := range ss.Books {
 			prevB := existingBooks[sb.ID]
+			merged := mergeBookScan(prevB, sb)
+			merged.ID = sb.ID
+			merged.SeriesID = ss.ID
+			merged.LibraryID = libraryID
 			bCreated, bUpdated := now, now
-			changed := true
 			if prevB != nil {
-				bCreated, bUpdated = now, now
-				// created_at is preserved by the upsert; only decide updated_at
-				if !(prevB.deleted || prevB.fileMtime != sb.FileMtime || prevB.sizeBytes != sb.SizeBytes || prevB.pageCount != sb.PageCount ||
-					prevB.name != sb.Name || prevB.title != sb.Title || prevB.number != sb.NumberText || prevB.numberSort != sb.NumberSort ||
-					prevB.seriesID != ss.ID || prevB.archivePath != sb.ArchivePath) {
-					changed = false
+				bCreated, bUpdated = prevB.CreatedAt, prevB.UpdatedAt
+				if bookDiff(prevB, merged) || prevB.Deleted || prevB.SeriesID != ss.ID {
+					bUpdated = now
 				}
 			}
-			if changed {
-				bUpdated = now
-			} else if prevB != nil {
-				bUpdated = prevB.updatedAt
-			}
-			if _, err := tx.Exec(`INSERT INTO books (id,series_id,library_id,scan_key,archive_path,archive_name,chapter_path,name,title,number_text,number_sort,page_count,size_bytes,media_type,file_mtime,file_hash,deleted,created_at,updated_at)
-				VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)
-				ON CONFLICT(id) DO UPDATE SET series_id=excluded.series_id, scan_key=excluded.scan_key, archive_path=excluded.archive_path,
-				  archive_name=excluded.archive_name, chapter_path=excluded.chapter_path, name=excluded.name, title=excluded.title,
-				  number_text=excluded.number_text, number_sort=excluded.number_sort, page_count=excluded.page_count,
-				  size_bytes=excluded.size_bytes, media_type=excluded.media_type, file_mtime=excluded.file_mtime,
-				  file_hash=excluded.file_hash, deleted=0, updated_at=excluded.updated_at`,
-				sb.ID, ss.ID, libraryID, sb.ScanKey, sb.ArchivePath, sb.ArchiveName, sb.ChapterPath, sb.Name, sb.Title, sb.NumberText, sb.NumberSort,
-				sb.PageCount, sb.SizeBytes, sb.MediaType, sb.FileMtime, sb.FileHash, bCreated, bUpdated); err != nil {
+			if err := upsertBook(tx, merged, bCreated, bUpdated); err != nil {
 				return res, err
 			}
 			if sb.Pages != nil {
-				if _, err := tx.Exec(`DELETE FROM book_pages WHERE book_id=?`, sb.ID); err != nil {
+				if err := replaceBookPages(tx, sb.ID, sb.Pages); err != nil {
 					return res, err
-				}
-				for i, pg := range sb.Pages {
-					if _, err := tx.Exec(`INSERT INTO book_pages (book_id,idx,entry_name,file_name,media_type,width,height,size_bytes) VALUES (?,?,?,?,?,?,?,?)`,
-						sb.ID, i, pg.EntryName, pg.FileName, pg.MediaType, pg.Width, pg.Height, pg.SizeBytes); err != nil {
-						return res, err
-					}
 				}
 			}
 		}
@@ -892,13 +1030,13 @@ func (s *Store) ApplyScan(libraryID string, scanned []model.ScannedSeries, warni
 
 	// Soft-delete books that vanished from this scan.
 	for id, old := range existingBooks {
-		if !seenBooks[id] && !old.deleted {
+		if !seenBooks[id] && !old.Deleted {
 			if _, err := tx.Exec(`UPDATE books SET deleted=1, updated_at=? WHERE id=?`, now, id); err != nil {
 				return res, err
 			}
 			res.Removed++
-			if old.seriesID != "" {
-				changedSeries[old.seriesID] = true
+			if old.SeriesID != "" {
+				changedSeries[old.SeriesID] = true
 			}
 		}
 	}
@@ -909,14 +1047,341 @@ func (s *Store) ApplyScan(libraryID string, scanned []model.ScannedSeries, warni
 			}
 		}
 	}
-	// NOTE: series rows with no live books are intentionally kept. They are
-	// hidden from listings, and keeping them means read progress survives a
-	// temporarily missing archive or folder. Deleting them would cascade into
-	// books and erase progress.
+	// NOTE: series rows with no live books are intentionally kept until the
+	// user runs "empty trash": they stay hidden while preserving progress if
+	// an archive reappears.
 	if err := tx.Commit(); err != nil {
 		return res, err
 	}
 	return res, nil
+}
+
+func maxMtime(books []model.ScannedBook) int64 {
+	var m int64
+	for _, b := range books {
+		if b.FileMtime > m {
+			m = b.FileMtime
+		}
+	}
+	return m
+}
+
+func nonNilStrings(v []string) []string {
+	if v == nil {
+		return []string{}
+	}
+	return v
+}
+
+func nonNilAuthors(v []model.Author) []model.Author {
+	if v == nil {
+		return []model.Author{}
+	}
+	return v
+}
+
+func equalIntPtr(a, b *int) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+// mergeBookScan merges scanner-derived values into an existing row while
+// preserving fields the user has locked.
+func mergeBookScan(prev *model.Book, sb model.ScannedBook) *model.Book {
+	if prev == nil {
+		return &model.Book{
+			ID: sb.ID, ScanKey: sb.ScanKey, ArchivePath: sb.ArchivePath, ArchiveName: sb.ArchiveName, ChapterPath: sb.ChapterPath,
+			Name: sb.Name, Title: sb.Title, NumberText: sb.NumberText, NumberSort: sb.NumberSort,
+			PageCount: sb.PageCount, SizeBytes: sb.SizeBytes, MediaType: sb.MediaType, FileMtime: sb.FileMtime, FileHash: sb.FileHash,
+			Summary: sb.Summary, Publisher: sb.Publisher, Language: sb.Language, ReleaseDate: sb.ReleaseDate,
+			Tags: nonNilStrings(sb.Tags), Authors: nonNilAuthors(sb.Authors), AgeRating: sb.AgeRating, Locks: map[string]bool{},
+		}
+	}
+	out := *prev
+	out.ScanKey = sb.ScanKey
+	out.ArchivePath = sb.ArchivePath
+	out.ArchiveName = sb.ArchiveName
+	out.ChapterPath = sb.ChapterPath
+	out.PageCount = sb.PageCount
+	out.SizeBytes = sb.SizeBytes
+	out.MediaType = sb.MediaType
+	out.FileMtime = sb.FileMtime
+	out.FileHash = sb.FileHash
+	out.Deleted = false
+	locks := prev.Locks
+	if locks == nil {
+		locks = map[string]bool{}
+	}
+	out.Locks = locks
+	if !locks["title"] {
+		out.Name = sb.Name
+		out.Title = sb.Title
+	}
+	if !locks["number"] {
+		out.NumberText = sb.NumberText
+	}
+	if !locks["numberSort"] {
+		out.NumberSort = sb.NumberSort
+	}
+	if !locks["summary"] {
+		out.Summary = sb.Summary
+	}
+	if !locks["publisher"] {
+		out.Publisher = sb.Publisher
+	}
+	if !locks["language"] {
+		out.Language = sb.Language
+	}
+	if !locks["releaseDate"] {
+		out.ReleaseDate = sb.ReleaseDate
+	}
+	if !locks["tags"] {
+		out.Tags = nonNilStrings(sb.Tags)
+	}
+	if !locks["authors"] {
+		out.Authors = nonNilAuthors(sb.Authors)
+	}
+	if !locks["ageRating"] {
+		out.AgeRating = sb.AgeRating
+	}
+	return &out
+}
+
+// mergeSeriesScan fills series metadata from the first chapter while respecting locks.
+func mergeSeriesScan(prev *model.Series, ss model.ScannedSeries, first *model.ScannedBook) *model.Series {
+	var out *model.Series
+	if prev == nil {
+		out = &model.Series{
+			Status: "ONGOING", ReadingDirection: "LEFT_TO_RIGHT",
+			Genres: []string{}, Tags: []string{}, Locks: map[string]bool{},
+		}
+		if ss.Status != "" {
+			out.Status = ss.Status
+		}
+	}
+	if prev != nil {
+		cp := *prev
+		out = &cp
+		if out.Locks == nil {
+			out.Locks = map[string]bool{}
+		}
+		if out.Status == "" {
+			out.Status = "ONGOING"
+		}
+		if out.ReadingDirection == "" {
+			out.ReadingDirection = "LEFT_TO_RIGHT"
+		}
+	}
+	locks := out.Locks
+	if !locks["title"] {
+		if prev == nil || ss.Name != "" {
+			out.Name = ss.Name
+		}
+	}
+	if !locks["titleSort"] {
+		out.TitleSort = strings.ToLower(strings.TrimSpace(out.Name))
+	}
+	if !locks["summary"] && out.Summary == "" {
+		out.Summary = first.Summary
+	}
+	if !locks["publisher"] && out.Publisher == "" {
+		out.Publisher = first.Publisher
+	}
+	if !locks["language"] && out.Language == "" {
+		out.Language = first.Language
+	}
+	if !locks["readingDirection"] && first.MangaDir != "" {
+		switch strings.ToUpper(first.MangaDir) {
+		case "RIGHT_TO_LEFT":
+			out.ReadingDirection = "RIGHT_TO_LEFT"
+		case "LEFT_TO_RIGHT":
+			out.ReadingDirection = "LEFT_TO_RIGHT"
+		case "WEBTOON", "VERTICAL":
+			out.ReadingDirection = "WEBTOON"
+		}
+	}
+	out.Genres = nonNilStrings(out.Genres)
+	out.Tags = nonNilStrings(out.Tags)
+	out.Locks = locks
+	return out
+}
+
+func seriesDiff(a, b *model.Series) bool {
+	return a.Name != b.Name || a.TitleSort != b.TitleSort || a.Summary != b.Summary || a.Publisher != b.Publisher ||
+		a.Status != b.Status || a.Language != b.Language || a.ReadingDirection != b.ReadingDirection ||
+		a.FileMtime != b.FileMtime || !reflect.DeepEqual(a.Genres, b.Genres) || !reflect.DeepEqual(a.Tags, b.Tags) ||
+		!equalIntPtr(a.AgeRating, b.AgeRating)
+}
+
+func bookDiff(a, b *model.Book) bool {
+	return a.Name != b.Name || a.Title != b.Title || a.NumberText != b.NumberText || a.NumberSort != b.NumberSort ||
+		a.PageCount != b.PageCount || a.SizeBytes != b.SizeBytes || a.MediaType != b.MediaType || a.FileMtime != b.FileMtime ||
+		a.FileHash != b.FileHash || a.ArchivePath != b.ArchivePath || a.ArchiveName != b.ArchiveName || a.ChapterPath != b.ChapterPath ||
+		a.Summary != b.Summary || a.Publisher != b.Publisher || a.Language != b.Language || a.ReleaseDate != b.ReleaseDate ||
+		!reflect.DeepEqual(nonNilStrings(a.Tags), nonNilStrings(b.Tags)) || !reflect.DeepEqual(nonNilAuthors(a.Authors), nonNilAuthors(b.Authors)) ||
+		!equalIntPtr(a.AgeRating, b.AgeRating)
+}
+
+func upsertBook(tx *sql.Tx, b *model.Book, createdAt, updatedAt string) error {
+	_, err := tx.Exec(`INSERT INTO books (id,series_id,library_id,scan_key,archive_path,archive_name,chapter_path,name,title,number_text,number_sort,page_count,size_bytes,media_type,file_mtime,file_hash,summary,publisher,language,release_date,tags,authors,age_rating,metadata_locks,deleted,created_at,updated_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)
+		ON CONFLICT(id) DO UPDATE SET series_id=excluded.series_id, scan_key=excluded.scan_key, archive_path=excluded.archive_path,
+		  archive_name=excluded.archive_name, chapter_path=excluded.chapter_path, name=excluded.name, title=excluded.title,
+		  number_text=excluded.number_text, number_sort=excluded.number_sort, page_count=excluded.page_count,
+		  size_bytes=excluded.size_bytes, media_type=excluded.media_type, file_mtime=excluded.file_mtime, file_hash=excluded.file_hash,
+		  summary=excluded.summary, publisher=excluded.publisher, language=excluded.language, release_date=excluded.release_date,
+		  tags=excluded.tags, authors=excluded.authors, age_rating=excluded.age_rating, metadata_locks=excluded.metadata_locks,
+		  deleted=0, updated_at=excluded.updated_at`,
+		b.ID, b.SeriesID, b.LibraryID, b.ScanKey, b.ArchivePath, b.ArchiveName, b.ChapterPath, b.Name, b.Title, b.NumberText, b.NumberSort,
+		b.PageCount, b.SizeBytes, b.MediaType, b.FileMtime, b.FileHash, b.Summary, b.Publisher, b.Language, b.ReleaseDate,
+		encodeStrings(nonNilStrings(b.Tags)), encodeAuthors(nonNilAuthors(b.Authors)), intPtrArg(b.AgeRating), encodeLocks(b.Locks),
+		createdAt, updatedAt)
+	return err
+}
+
+func replaceBookPages(tx *sql.Tx, bookID string, pages []model.ScannedPage) error {
+	if _, err := tx.Exec(`DELETE FROM book_pages WHERE book_id=?`, bookID); err != nil {
+		return err
+	}
+	for i, pg := range pages {
+		if _, err := tx.Exec(`INSERT INTO book_pages (book_id,idx,entry_name,file_name,media_type,width,height,size_bytes) VALUES (?,?,?,?,?,?,?,?)`,
+			bookID, i, pg.EntryName, pg.FileName, pg.MediaType, pg.Width, pg.Height, pg.SizeBytes); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SaveSeriesMetadata persists user-edited series metadata and its lock flags.
+func (s *Store) SaveSeriesMetadata(x *model.Series) error {
+	now := Now()
+	res, err := s.db.Exec(`UPDATE series SET name=?, title_sort=?, summary=?, publisher=?, status=?, language=?, reading_direction=?,
+		genres=?, tags=?, age_rating=?, metadata_locks=?, updated_at=? WHERE id=?`,
+		x.Name, x.TitleSort, x.Summary, x.Publisher, x.Status, x.Language, x.ReadingDirection,
+		encodeStrings(nonNilStrings(x.Genres)), encodeStrings(nonNilStrings(x.Tags)), intPtrArg(x.AgeRating), encodeLocks(x.Locks), now, x.ID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	x.UpdatedAt = now
+	return nil
+}
+
+// SaveBookMetadata persists user-edited book metadata and its lock flags.
+func (s *Store) SaveBookMetadata(b *model.Book) error {
+	now := Now()
+	res, err := s.db.Exec(`UPDATE books SET name=?, title=?, number_text=?, number_sort=?, summary=?, publisher=?, language=?,
+		release_date=?, tags=?, authors=?, age_rating=?, metadata_locks=?, updated_at=? WHERE id=?`,
+		b.Name, b.Title, b.NumberText, b.NumberSort, b.Summary, b.Publisher, b.Language, b.ReleaseDate,
+		encodeStrings(nonNilStrings(b.Tags)), encodeAuthors(nonNilAuthors(b.Authors)), intPtrArg(b.AgeRating), encodeLocks(b.Locks), now, b.ID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	_, _ = s.db.Exec(`UPDATE series SET updated_at=? WHERE id=(SELECT series_id FROM books WHERE id=?)`, now, b.ID)
+	b.UpdatedAt = now
+	return nil
+}
+
+// SaveBookAnalysis replaces the rows and pages produced from one archive while
+// preserving locked metadata fields. Chapters that disappeared from the archive
+// are soft-deleted.
+func (s *Store) SaveBookAnalysis(libraryID, seriesID, archivePath string, analyzed []model.ScannedBook) error {
+	now := Now()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	existing := map[string]*model.Book{}
+	rows, err := tx.Query(`SELECT `+bookCols+` FROM books b JOIN series s ON s.id=b.series_id WHERE b.library_id=? AND b.archive_path=?`, libraryID, archivePath)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		b, err := scanBook(rows)
+		if err != nil {
+			rows.Close()
+			return err
+		}
+		existing[b.ID] = b
+	}
+	rows.Close()
+	seen := map[string]bool{}
+	for _, sb := range analyzed {
+		seen[sb.ID] = true
+		prev := existing[sb.ID]
+		merged := mergeBookScan(prev, sb)
+		merged.ID = sb.ID
+		merged.SeriesID = seriesID
+		merged.LibraryID = libraryID
+		createdAt, updatedAt := now, now
+		if prev != nil {
+			createdAt = prev.CreatedAt
+			if !bookDiff(prev, merged) && !prev.Deleted {
+				updatedAt = prev.UpdatedAt
+			}
+		}
+		if err := upsertBook(tx, merged, createdAt, updatedAt); err != nil {
+			return err
+		}
+		if sb.Pages != nil {
+			if err := replaceBookPages(tx, sb.ID, sb.Pages); err != nil {
+				return err
+			}
+		}
+	}
+	for id, old := range existing {
+		if !seen[id] && !old.Deleted {
+			if _, err := tx.Exec(`UPDATE books SET deleted=1, updated_at=? WHERE id=?`, now, id); err != nil {
+				return err
+			}
+		}
+	}
+	if seriesID != "" {
+		if _, err := tx.Exec(`UPDATE series SET updated_at=? WHERE id=?`, now, seriesID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// EmptyTrash permanently removes soft-deleted books and series without books.
+func (s *Store) EmptyTrash(libraryID string) (books, series int64, err error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, 0, err
+	}
+	defer tx.Rollback()
+	var res sql.Result
+	if libraryID != "" {
+		res, err = tx.Exec(`DELETE FROM books WHERE deleted=1 AND library_id=?`, libraryID)
+	} else {
+		res, err = tx.Exec(`DELETE FROM books WHERE deleted=1`)
+	}
+	if err != nil {
+		return 0, 0, err
+	}
+	books, _ = res.RowsAffected()
+	if libraryID != "" {
+		res, err = tx.Exec(`DELETE FROM series WHERE library_id=? AND id NOT IN (SELECT DISTINCT series_id FROM books)`, libraryID)
+	} else {
+		res, err = tx.Exec(`DELETE FROM series WHERE id NOT IN (SELECT DISTINCT series_id FROM books)`)
+	}
+	if err != nil {
+		return 0, 0, err
+	}
+	series, _ = res.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		return 0, 0, err
+	}
+	return books, series, nil
 }
 
 // --- readlists ---

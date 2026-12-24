@@ -9,6 +9,6 @@ comics/
 *.db-shm
 *.db-wal
 *.exe
-komga-lite
+nook
 initial-admin-password.txt
 docker-compose.override.yml

@@ -22,6 +22,7 @@ func NewID() string {
 // The same library, archive path and internal chapter path always yields the same ID,
 // so read progress survives rescans.
 func DeterministicID(parts ...string) string {
+	// Keep the legacy salt: changing it would change IDs and orphan existing read progress.
 	h := sha1.Sum([]byte("komga-lite\x00" + strings.Join(parts, "\x01")))
 	return idEncoding.EncodeToString(h[:16])[:26]
 }

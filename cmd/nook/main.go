@@ -19,9 +19,9 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
-	"komga-lite/internal/api"
-	"komga-lite/internal/scanner"
-	"komga-lite/internal/store"
+	"nook/internal/api"
+	"nook/internal/scanner"
+	"nook/internal/store"
 )
 
 var version = "0.1.0"
@@ -56,7 +56,7 @@ func envInt(key string, def int) int {
 func randomPassword() string {
 	b := make([]byte, 12)
 	if _, err := rand.Read(b); err != nil {
-		return "komga-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+		return "nook-" + strconv.FormatInt(time.Now().UnixNano(), 36)
 	}
 	s := base64.RawURLEncoding.EncodeToString(b)
 	return s[:14]
@@ -78,7 +78,7 @@ func main() {
 	)
 	flag.Parse()
 	if *showVer {
-		fmt.Println("komga-lite", version)
+		fmt.Println("nook", version)
 		return
 	}
 	if *port <= 0 || *port > 65535 {
@@ -92,7 +92,17 @@ func main() {
 	if err := os.MkdirAll(dataAbs, 0o755); err != nil {
 		log.Fatalf("cannot create data dir %s: %v", dataAbs, err)
 	}
-	st, err := store.Open(filepath.Join(dataAbs, "komga.db"))
+	// Nook was previously shipped as "komga-lite"; keep an existing database when upgrading.
+	dbPath := filepath.Join(dataAbs, "nook.db")
+	legacyPath := filepath.Join(dataAbs, "komga.db")
+	if _, err := os.Stat(dbPath); os.IsNotExist(err) {
+		if _, lerr := os.Stat(legacyPath); lerr == nil {
+			_ = os.Rename(legacyPath, dbPath)
+			_ = os.Rename(legacyPath+"-wal", dbPath+"-wal")
+			_ = os.Rename(legacyPath+"-shm", dbPath+"-shm")
+		}
+	}
+	st, err := store.Open(dbPath)
 	if err != nil {
 		log.Fatalf("cannot open database: %v", err)
 	}
@@ -101,7 +111,7 @@ func main() {
 	sc := scanner.New(st)
 	srv := api.New(st, sc, api.Config{
 		DataDir:      dataAbs,
-		ServerName:   env("SERVER_NAME", "Komga Lite"),
+		ServerName:   env("SERVER_NAME", "Nook"),
 		Version:      version,
 		ScanInterval: time.Duration(*scanEvery) * time.Minute,
 	})
@@ -189,7 +199,7 @@ func main() {
 		_ = httpSrv.Shutdown(shutdownCtx)
 	}()
 
-	log.Printf("Komga Lite %s listening on http://%s (data: %s)", version, addr, dataAbs)
+	log.Printf("Nook %s listening on http://%s (data: %s)", version, addr, dataAbs)
 	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("server error: %v", err)
 	}

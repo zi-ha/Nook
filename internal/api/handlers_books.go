@@ -11,9 +11,9 @@ import (
 	"strconv"
 	"strings"
 
-	"komga-lite/internal/archive"
-	"komga-lite/internal/model"
-	"komga-lite/internal/store"
+	"nook/internal/archive"
+	"nook/internal/model"
+	"nook/internal/store"
 )
 
 func boolPtr(b bool) *bool { return &b }

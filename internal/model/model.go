@@ -29,6 +29,11 @@ type Library struct {
 	LastScanAt string `json:"-"`
 }
 
+type Author struct {
+	Name string `json:"name"`
+	Role string `json:"role"`
+}
+
 type Series struct {
 	ID               string
 	LibraryID        string
@@ -40,6 +45,10 @@ type Series struct {
 	Status           string
 	Language         string
 	ReadingDirection string
+	Genres           []string
+	Tags             []string
+	AgeRating        *int
+	Locks            map[string]bool
 	FileMtime        int64
 	CreatedAt        string
 	UpdatedAt        string
@@ -71,6 +80,14 @@ type Book struct {
 	MediaType   string
 	FileMtime   int64
 	FileHash    string
+	Summary     string
+	Publisher   string
+	Language    string
+	ReleaseDate string
+	Tags        []string
+	Authors     []Author
+	AgeRating   *int
+	Locks       map[string]bool
 	Deleted     bool
 	CreatedAt   string
 	UpdatedAt   string
@@ -144,6 +161,14 @@ type ScannedBook struct {
 	MediaType   string
 	FileMtime   int64
 	FileHash    string
+	Summary     string
+	Publisher   string
+	Language    string
+	ReleaseDate string
+	Tags        []string
+	Authors     []Author
+	AgeRating   *int
+	MangaDir    string        // reading direction hint from ComicInfo
 	Pages       []ScannedPage // nil means "unchanged, keep existing pages"
 	Multi       bool          // chapter came from a multi-chapter archive
 	ArchiveRel  string
