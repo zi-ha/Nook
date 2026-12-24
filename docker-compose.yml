@@ -1,0 +1,29 @@
+services:
+  komga-lite:
+    build:
+      context: .
+      args:
+        VERSION: "0.1.0"
+    image: komga-lite:latest
+    container_name: komga-lite
+    restart: unless-stopped
+    ports:
+      - "25600:25600"
+    environment:
+      # 漫画目录（容器内路径，对应下面 volumes 的 /comics）
+      LIBRARY_DIR: /comics
+      LIBRARY_NAME: 漫画库
+      # 数据目录：SQLite 数据库、缩略图缓存、初始密码文件
+      DATA_DIR: /data
+      # 首次启动时创建的管理员账号（仅在数据库里还没有任何用户时生效）
+      ADMIN_EMAIL: admin@example.com
+      # 留空则自动生成随机密码，并写入 /data/initial-admin-password.txt
+      ADMIN_PASSWORD: ""
+      AUTO_LIBRARY: "true"
+      SCAN_ON_STARTUP: "true"
+      # 周期性重扫间隔（分钟），0 表示关闭；例如设为 60 表示每小时重扫一次
+      SCAN_INTERVAL_MINUTES: "0"
+      TZ: Asia/Shanghai
+    volumes:
+      - ./data:/data
+      - ./comics:/comics

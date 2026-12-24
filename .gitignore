@@ -1,0 +1,13 @@
+# 运行时数据
+/data/
+/comics/
+*.db
+*.db-shm
+*.db-wal
+*.exe
+/komga-lite
+initial-admin-password.txt
+
+# 本地工具/工作区
+.workbuddy/
+*.log

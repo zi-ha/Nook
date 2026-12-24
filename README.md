@@ -1,0 +1,550 @@
+# Komga Lite
+
+一个用 Go 写的、**与 Komga 协议兼容**的自托管漫画库服务，专门解决"漫画都放在压缩包里、压缩包内又有很多子文件夹"的问题：
+
+- **压缩包里的每个子文件夹 = 一个可单独阅读的章节**，手机阅读器（Mihon / Tachiyomi 的 Komga 扩展、Panels 等）里能直接切换章节；
+- 完整的**账号系统**（多用户、管理员/普通用户、bcrypt 密码、网页会话、Basic Auth、API Key）；
+- 每用户独立的**阅读进度云端同步**（网页阅读器和手机阅读器共用一份进度，含 Tachiyomi 系列进度接口）；
+- 兼容 Komga 的 **REST API**（`/api/v1`、`/api/v2`）、**OPDS 1.2** 与内置 Web 阅读器；
+- 单二进制、纯 Go（不需要 CGO），自带嵌入式 Web UI，一个 `Dockerfile` 即可运行。
+
+---
+
+## 目录
+
+1. [快速开始](#快速开始)
+2. [压缩包内子文件夹 = 章节](#压缩包内子文件夹--章节)
+3. [首次登录](#首次登录)
+4. [手机阅读器连接](#手机阅读器连接)
+5. [阅读进度同步](#阅读进度同步)
+6. [配置项](#配置项)
+7. [API 与协议兼容范围](#api-与协议兼容范围)
+8. [常见问题](#常见问题)
+9. [GitHub Actions 手动构建（GHCR）](#github-actions-手动构建ghcr)
+10. [开发与测试](#开发与测试)
+
+---
+
+## 快速开始
+
+> 本仓库已包含 `Dockerfile`、`docker-compose.yml` 与手动构建工作流 `.github/workflows/docker-publish.yml`。构建和运行需要 Docker / Docker Compose。
+
+### 方式一：docker compose（推荐）
+
+```bash
+# 1. 准备目录
+mkdir -p comics data
+# 把 .cbz / .zip / .cbr / .rar 漫画压缩包放进 comics/（可以有子文件夹）
+
+# 2. 启动（首次会编译镜像）
+docker compose up -d --build
+
+# 3. 打开网页
+#    http://localhost:25600
+```
+
+默认配置在 `docker-compose.yml` 里：
+
+| 项 | 默认值 |
+| --- | --- |
+| 漫画目录（宿主机） | `./comics` → 容器 `/comics` |
+| 数据目录（宿主机） | `./data` → 容器 `/data`（SQLite 数据库、缩略图缓存、初始密码文件） |
+| 管理员邮箱 | `admin@example.com` |
+| 管理员密码 | 留空 → 首次启动自动生成，见下文"首次登录" |
+
+### 方式二：docker run
+
+```bash
+docker build -t komga-lite:latest .
+
+docker run -d \
+  --name komga-lite \
+  --restart unless-stopped \
+  -p 25600:25600 \
+  -v /你的/comics:/comics \
+  -v /你的/data:/data \
+  -e ADMIN_EMAIL=admin@example.com \
+  -e ADMIN_PASSWORD=换成你的密码 \
+  -e SCAN_ON_STARTUP=true \
+  komga-lite:latest
+```
+
+Windows（PowerShell）把 `/你的/comics` 换成类似 `D:\Comics` 的绝对路径即可：
+
+```powershell
+docker run -d --name komga-lite --restart unless-stopped -p 25600:25600 `
+  -v "D:\Comics:/comics" -v "D:\KomgaData:/data" `
+  -e ADMIN_EMAIL=admin@example.com -e ADMIN_PASSWORD=换成你的密码 `
+  komga-lite:latest
+```
+
+启动后容器会自动：
+
+1. 首次初始化数据库并创建管理员账号；
+2. 为 `/comics` 自动创建一个名为"漫画库"的资料库（`AUTO_LIBRARY=true`）；
+3. 后台扫描该资料库（`SCAN_ON_STARTUP=true`）。
+
+> 镜像内置健康检查 `GET /api/v1/health`，`docker ps` 的 STATUS 会显示 `healthy`。
+
+### 方式三：拉取 GitHub Actions 构建好的镜像（GHCR）
+
+仓库内置了一个**只手动触发**的 GitHub Actions 工作流，会把多平台镜像推送到 GitHub Container Registry：
+
+```bash
+# 把 <owner>/<repo> 换成你的 GitHub 用户名小写 / 仓库名小写，如 ghcr.io/alice/komga:latest
+docker pull ghcr.io/<owner>/<repo>:latest
+
+docker run -d --name komga-lite --restart unless-stopped -p 25600:25600 \
+  -v /你的/comics:/comics -v /你的/data:/data \
+  -e ADMIN_EMAIL=admin@example.com -e ADMIN_PASSWORD=换成你的密码 \
+  ghcr.io/<owner>/<repo>:latest
+```
+
+首次使用前需要先在 GitHub 上手动运行一次工作流，详见 [GitHub Actions 手动构建（GHCR）](#github-actions-手动构建ghcr)。
+
+### 本地直接运行（不用 Docker）
+
+需要 Go 1.26+：
+
+```bash
+go run ./cmd/komga-lite -library-dir ./comics -data-dir ./data -admin-email admin@example.com -admin-password 你的密码 -scan-on-startup
+# 打开 http://localhost:25600
+```
+
+---
+
+## 压缩包内子文件夹 = 章节
+
+这是和原版 Komga 最大的区别。原版 Komga 一个压缩包只算作"一本书"（内部目录会被忽略），而这里的规则是：
+
+> **一个压缩包内，每个"直接包含图片文件"的文件夹都成为一个独立的章节（协议里的 book）**，可以单独选择阅读，并且拥有自己的阅读进度。
+
+### 例 1：多章节合集
+
+`comics/海贼王/合集.cbz`：
+
+```
+合集.cbz
+├── 第1话/
+│   ├── 001.jpg
+│   └── 002.jpg
+├── 第2话/
+│   ├── 001.jpg
+│   └── 002.jpg
+├── 第10话/
+│   └── 001.jpg
+├── 封面.jpg
+└── 说明.txt
+```
+
+扫描后，系列"海贼王"下会出现 4 个可单独阅读的章节：
+
+| 章节标题（title） | 名称（name） | 页面 | number / numberSort |
+| --- | --- | --- | --- |
+| `第1话` | `合集 - 第1话` | 2 页 | 1 / 1 |
+| `第2话` | `合集 - 第2话` | 2 页 | 2 / 2 |
+| `第10话` | `合集 - 第10话` | 1 页 | 3 / 3 |
+| `合集`（根目录） | `合集` | 1 页（只有根目录的 `封面.jpg`） | 4 / 4 |
+
+说明：
+
+- 文件夹按**自然排序**（`第2话` 排在 `第10话` 前面，`Ch.2` 排在 `Ch.10` 前面）。
+- 多章节合集里的章节序号（`numberSort` / `number`）会被统一重排为 `1..N`，保证 Mihon 等阅读器里的"下一话/上一话"和章节号顺序正确。
+- 文件名带中文数字（`第一话`、`第十二话`）也能被解析用于单章节的编号。
+
+### 例 2：嵌套子文件夹
+
+```
+合集.cbz
+├── 第3话/
+│   ├── 上/
+│   │   ├── 001.jpg
+│   │   └── 002.jpg
+│   └── 下/
+│       └── 001.jpg
+└── 第4话/
+    └── 001.jpg
+```
+
+会得到 3 个章节：`第3话 / 上`、`第3话 / 下`、`第4话`。
+
+- 判定依据是"直接包含图片的目录"：`第3话` 文件夹里没有直接放图片，所以 `上`、`下` 各自成为一章；
+- 如果你希望 `第3话` 是一章，把图片直接放到 `第3话/` 里（不要再多套一层）。
+- 某一话分成上下两半且都放入图片，就会显示为两章，各自有进度——这也符合"按目录切章节"的直觉。
+
+### 例 3：单章节压缩包
+
+根目录直接放图片的压缩包（没有再套子文件夹）就只是一个章节：
+
+```
+vol1.cbz
+├── 001.jpg
+├── 002.jpg
+└── 003.jpg
+```
+
+### 系列是怎么分组的
+
+| 压缩包位置 | 分组结果 |
+| --- | --- |
+| `comics/海贼王/vol1.cbz`、`comics/海贼王/合集.cbz` | 同一个系列，系列名 = 所在文件夹名 `海贼王` |
+| `comics/另一部.cbz`（直接放在库根目录） | 单独成一个系列，系列名 = 压缩包名（去掉扩展名）`另一部` |
+| `comics/A/B/x.cbz` | 系列名 = 它的直接父文件夹名 `B`（不会递归合并到 `A`） |
+
+一个系列内多本书的排序规则：先按压缩包路径自然排序，再按压缩包内章节顺序；若系列里存在多章节压缩包，则整体按 `1..N` 顺序编号。
+
+### 支持的文件格式与忽略规则
+
+- 漫画压缩包：`.cbz`、`.zip`、`.cbr`、`.rar`（ZIP 支持 UTF-8 文件名，非 UTF-8 的中文（GBK/GB18030）文件名会自动转换修复；RAR 使用纯 Go 解码，RAR4/RAR5 均支持，固实压缩包会稍慢）。
+- 图片：`.jpg/.jpeg/.jfif`、`.png`、`.webp`、`.gif`、`.bmp`、`.avif`、`.tif/.tiff`、`.heic/.heif`、`.jxl`（阅读器无法显示的格式会原样提供原始字节，由客户端处理）。
+- 自动忽略：任何以 `.` 开头的目录/文件、`__MACOSX/`、`._*`、`Thumbs.db`、`desktop.ini`、`@eaDir/`、`#recycle/`、`$RECYCLE.BIN/`、`System Volume Information/`、`lost+found/` 以及非图片文件（`说明.txt`、`ComicInfo.xml` 等）。
+- 每个章节的**第 1 页**用于生成书封面，系列封面取系列第一本的封面；Web UI 和 `/thumbnail` 接口使用同一份缓存。
+
+### 重新扫描与进度保护
+
+- 重新扫描是增量的：压缩包大小和修改时间都没变的，直接复用已有解析结果（不重新打开压缩包）；新增/修改的压缩包才会重新解析。
+- 删除或改名的章节只做**软删除**（不再显示、进度保留）；文件恢复后章节 ID 不变，原来的阅读进度会自动回来。空系列同样会被隐藏而不是删除。
+- 重扫是单事务落库，不会出现"扫到一半断掉导致库残缺"。
+- 首次扫描后如需再次扫描：
+  - 网页：管理（Admin）→ 资料库 → 扫描；
+  - 接口：`POST /api/v1/libraries/{id}/scan`；
+  - 或设置 `SCAN_INTERVAL_MINUTES=60` 定时自动重扫。
+
+---
+
+## 首次登录
+
+网页地址：`http://localhost:25600`（或 `http://服务器IP:25600`）。
+
+- **邮箱**：`ADMIN_EMAIL`（默认 `admin@example.com`）。
+- **密码**：
+  - 若设置了 `ADMIN_PASSWORD`（至少 6 位），就是你设置的那个；
+  - 若没设置（`docker-compose.yml` 默认留空），首次启动会生成随机密码：
+    ```bash
+    docker logs komga-lite | grep -i admin
+    # 或者直接查看挂载出来的文件：
+    cat data/initial-admin-password.txt
+    ```
+- 管理员登录后建议在 **右上角头像 → 账号** 里修改密码，并可在此页面创建 **API 密钥**。
+- **用户管理**在 **管理 → 用户**：可新建普通用户、改角色、重置密码、删除用户。每个用户的数据（尤其是阅读进度）完全隔离。
+- 创建用户时如果只选了 `ADMIN` 角色也会自动带上 `USER` 角色（与 Komga 一致）。
+
+---
+
+## 手机阅读器连接
+
+### Mihon / Tachiyomi（Komga 扩展）
+
+1. 在手机上安装支持扩展的版本（Mihon、TachiyomiSY 等）；
+2. 进入 **浏览 / 扩展**，安装扩展仓库里的 **Komga** 扩展（`Komga` source）；
+3. 在 **来源** 里打开 **Komga**，填写：
+   - **地址（Address）**：`http://服务器IP:25600`（不需要末尾的 `/`，例如 `http://192.168.1.10:25600`；如果你用了反向代理/HTTPS 就填代理地址）
+   - **邮箱 / 用户名**：你的 Komga 账号邮箱，例如 `admin@example.com`
+   - **密码**：该账号的密码
+4. 保存后即可在"浏览"里看到系列；点进系列能看到**章节列表**——每个章节就是上文所说的压缩包内子文件夹，可单独点开阅读，也可用"下一话/上一话"切换。读完到最后一页（或手动标记已读）会写回进度。
+
+> 扩展走的是 Komga 的 `/api/v1/...` HTTP Basic 接口；服务端的 `GET /api/v1/series`、`/api/v1/series/{id}/books`、`/api/v1/books/{id}/pages`、页面图片、`/api/v1/books/{id}/read-progress` 等接口和 DTO 字段都按 Komga 的形状实现，`next`/`previous` 和 Tachiyomi 进度接口也一并支持。
+
+### Panels（iOS / Android）、其他 Komga 客户端
+
+- 类型选 **Komga**，服务器地址 `http://服务器IP:25600`，填邮箱和密码（Basic Auth）即可。
+- 网页端与手机端读的是**同一份阅读进度**。
+
+### OPDS 客户端
+
+- 目录地址：`http://服务器IP:25600/opds/v1.2/catalog`（`/opds` 会 302 跳转过来），认证方式为 HTTP Basic（邮箱 + 密码）。
+- 支持：继续阅读（Keep reading）、全部系列、搜索（OpenSearch 描述）、资料库、最新书籍、书单、系列详情（带 PSE 分页扫描流）、按页取图 `/opds/v1.2/books/{id}/pages/{page}`。
+
+### API 密钥（可选）
+
+在 网页 → 头像 → 账号 → **API 密钥** 新建密钥，明文只显示一次（形如 `kmg_...`）。之后可用：
+
+```bash
+curl -H "X-API-Key: kmg_你的密钥" http://127.0.0.1:25600/api/v1/series
+```
+
+（也支持 `Authorization: Bearer <key>`；会话 token 可用 `X-Auth-Token` 请求头或 `komga_session` Cookie。）
+
+### 反向代理注意
+
+- 如果放在 Nginx/Caddy 后面，请转发 `Host` 与 `X-Forwarded-Proto`（OPDS 链接根据这两个头拼绝对地址）。
+- 若发现登录后刷新又回到登录页，检查代理是否把 `Cookie` 丢了；本地调试请用 `http://`（没有开启强制 HTTPS 跳转）。
+
+---
+
+## 阅读进度同步
+
+- 每个用户 × 每个章节（book）一条进度：`page`（1 开始）、`completed`、`readDate`、`deviceId`/`deviceName`。
+- 翻到最后一页会自动标记为已完成；也可以显式 `{"completed": true}`。
+- 服务端提供 4 层接口，覆盖原版 Komga 与 Tachiyomi 扩展的用法：
+
+| 用途 | 接口 |
+| --- | --- |
+| 单章节进度（读 / 写 / 删） | `GET/PATCH/DELETE /api/v1/books/{id}/read-progress` |
+| 系列批量标已读 / 标未读 | `POST/DELETE /api/v1/series/{id}/read-progress` |
+| 系列 Tachiyomi 进度（v2） | `GET/PUT /api/v2/series/{id}/read-progress/tachiyomi` |
+| 系列 Tachiyomi 进度（v1） | `GET/PUT /api/v1/series/{id}/read-progress/tachiyomi` |
+| 书单 Tachiyomi 进度 | `GET/PUT /api/v1/readlists/{id}/read-progress/tachiyomi` |
+
+- **Web 阅读器**（内置）：纵向滚动 / 单页翻页、从右到左（日漫）模式、页宽调节、章节目录抽屉、上一话/下一话。
+  - 翻页时会**自动保存进度**（防抖 650ms；关闭页面/切后台时用 `keepalive` 再兜底提交一次）；顶部状态会显示"已同步 HH:MM · 同步中… · 同步失败 · 重试"。
+  - 阅读偏好（模式/方向/宽度）保存在浏览器本地 `localStorage`。
+- 在手机阅读器里读的进度，刷新网页或下次打开会直接定位到那一页；反之亦然。
+- 批量脚本里可以循环调用 `PATCH /api/v1/books/{id}/read-progress`，或整系列调用 `POST /api/v1/series/{id}/read-progress` 一键标记已读。
+
+---
+
+## 配置项
+
+全部通过环境变量（Docker）或同名命令行参数（`-port` 等）配置，环境变量优先规则见下：命令行参数未显式指定时读取环境变量。
+
+| 环境变量 | 命令行参数 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `PORT` | `-port` | `25600` | HTTP 监听端口 |
+| `HOST` | `-host` | 空（所有网卡） | 监听地址，如 `127.0.0.1` |
+| `DATA_DIR` | `-data-dir` | `./data`（镜像内 `/data`） | 数据库 `komga.db`、缩略图缓存 `thumbnails/`、`initial-admin-password.txt` |
+| `LIBRARY_DIR` | `-library-dir` | 空（镜像内 `/comics`） | 漫画根目录；配合 `AUTO_LIBRARY` 自动建库 |
+| `LIBRARY_NAME` | `-library-name` | `漫画库` | 自动创建的资料库名称 |
+| `AUTO_LIBRARY` | `-auto-library` | `LIBRARY_DIR` 非空时为 `true` | 若没有 root 为 `LIBRARY_DIR` 的资料库则自动创建 |
+| `ADMIN_EMAIL` | `-admin-email` | `admin@example.com` | 初始管理员邮箱（仅首次、库里没有任何用户时生效） |
+| `ADMIN_PASSWORD` | `-admin-password` | 空（自动生成随机密码写入 `DATA_DIR/initial-admin-password.txt`） | 初始管理员密码，至少 6 位 |
+| `SCAN_ON_STARTUP` | `-scan-on-startup` | `false`（镜像内 `true`） | 启动后后台扫描所有资料库 |
+| `SCAN_INTERVAL_MINUTES` | `-scan-interval-minutes` | `0`（关闭） | 定时重扫间隔（分钟），启动 5 秒后先扫一次再周期执行 |
+| `SERVER_NAME` | — | `Komga Lite` | `/api/v1/server/info` 与页面显示的服务器名 |
+| `TZ` | — | `Asia/Shanghai`（镜像内） | 时区 |
+
+> 修改 `ADMIN_EMAIL` / `ADMIN_PASSWORD` 只对"全新数据库"生效；已有用户后请用网页或 API 改密。
+> 资料库也可以在网页 **管理 → 资料库** 里添加/编辑/删除，root 必须指向容器内可访问的真实目录（Docker 部署就是 `/comics` 下你映射进来的子目录）。
+
+### 数据持久化与备份
+
+只需备份挂载出来的 `data/` 目录：
+
+- `data/komga.db`（及运行时的 `-wal`/`-shm`）：用户、资料库、系列/书籍、页面信息、阅读进度、书单、集合、API 密钥哈希；
+- `data/thumbnails/`：可再生的缩略图缓存（删掉会自动重建，变慢一点而已）。
+
+> 容器默认以 root 运行，这样无论宿主机挂载目录属于哪个用户都能正常读写 `/data` 和 `/comics`。若你想指定运行用户，可在 `docker run` 加 `--user UID:GID`（需保证该用户对两个挂载目录有读写权限）。
+
+---
+
+## API 与协议兼容范围
+
+以下端点已实现并通过端到端测试（`internal/api/api_test.go`）。未列出的原版端点/字段（如系列元数据编辑、外部文件导入、Kobo 同步、OAuth 第三方登录、细粒度库共享/年龄分级过滤）未实现；`analyze`、`metadata/refresh`、`empty-trash` 接受请求并返回 `202`，但不做额外动作（无需人工触发分析）。
+
+### 认证与账号
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `GET` | `/api/v1/health` | 健康检查 `{"status":"UP"}`（免认证） |
+| `GET` | `/api/v1/server/info` | `{name, version, hasAdmin, apiVersion}`（免认证） |
+| `POST` | `/api/v1/auth/login` | JSON `{email,password}` → `{token,user}` + 设置 `komga_session` Cookie |
+| `POST` | `/login` | 表单登录（浏览器页面） |
+| `POST` | `/api/v1/auth/logout` | 注销当前会话 |
+| `POST` | `/api/v1/auth/password` | 修改自己的密码 `{oldPassword,newPassword}` |
+| `GET` | `/api/v2/users/me`、`/api/v1/users/me` | 当前用户信息（含 `roles`） |
+| `PATCH` | `/api/v2/users/me/password` | 修改自己的密码 |
+| `GET/POST` | `/api/v2/users/me/api-keys` | 列出（脱敏 `******` + `prefix`）/ 创建 API 密钥（明文仅创建时返回） |
+| `DELETE` | `/api/v2/users/me/api-keys/{keyId}` | 撤销 API 密钥 |
+| `GET/POST` | `/api/v2/users` | 用户列表（分页/搜索）/ 新建 |
+| `PATCH/DELETE` | `/api/v2/users/{id}` | 改角色/邮箱 / 删除（禁止删除或降级最后一个管理员、禁止删除自己） |
+| `PATCH` | `/api/v2/users/{id}/password` | 管理员重置他人密码 |
+
+未认证访问 `/api/**`、`/opds/**` 返回 `401` 并带 `WWW-Authenticate: Basic realm="Komga", charset="UTF-8"`。需要管理员的接口对普通用户返回 `403`。
+
+### 资料库 / 系列 / 书籍
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `GET/POST` | `/api/v1/libraries` | 列表（非管理员不返回 `root`）/ 新建 |
+| `GET/PATCH/PUT/DELETE` | `/api/v1/libraries/{id}` | 详情 / 修改 / 删除 |
+| `POST` | `/api/v1/libraries/{id}/scan` | 同步扫描并返回 `ScanResult`（页面数、新书数、移除数、耗时、警告） |
+| `POST` | `/api/v1/libraries/{id}/{analyze,metadata/refresh,empty-trash}` | `202` |
+| `GET/POST` | `/api/v1/series`、`/api/v1/series/list` | 系列列表：`search`、`library_id`、`read_status`、`status`、`sort`、分页 |
+| `GET` | `/api/v1/series/{latest,new,updated}` | 最新/新增/更新系列 |
+| `GET` | `/api/v1/series/{id}` | 系列详情（含 `booksCount/booksReadCount/booksInProgressCount/booksUnreadCount`、`booksMetadata`） |
+| `GET` | `/api/v1/series/{id}/thumbnail` | 系列封面（JPEG） |
+| `GET` | `/api/v1/series/{id}/books` | 系列下的章节列表（即拆出来的子文件夹） |
+| `POST/DELETE` | `/api/v1/series/{id}/read-progress` | 整个系列标已读 / 标未读 |
+| `GET/PUT` | `/api/v1|v2/series/{id}/read-progress/tachiyomi` | 系列 Tachiyomi 进度（`lastBookNumberSortRead`、`lastReadContinuousNumberSort`、`maxNumberSort`、v1 `lastReadContinuousIndex`） |
+| `GET` | `/api/v1/series/{id}/collections` | 系列所属集合 |
+| `GET` | `/api/v1/books`、`/api/v1/books/latest`、`/api/v1/books/ondeck` | 书籍列表（`search/library_id/read_status/series_id/sort` 等）/ 最新 / 在读 |
+| `POST` | `/api/v1/books/list` | 批量取书籍（按 ID） |
+| `GET` | `/api/v1/books/{id}`、`/previous`、`/next` | 单本详情 / 同系列上一话、下一话 |
+| `GET` | `/api/v1/books/{id}/pages` | 页面列表（`number/fileName/mediaType/width/height/sizeBytes`） |
+| `GET` | `/api/v1/books/{id}/pages/{pageNumber}` | 页面图片（支持 `?zero_based=true`、`ETag`/`If-None-Match` 304、`Content-Disposition`） |
+| `GET` | `/api/v1/books/{id}/pages/{pageNumber}/thumbnail` | 单页原图/缩略图（同页面接口） |
+| `GET` | `/api/v1/books/{id}/file`、`/thumbnail`、`/thumbnails` | 下载原压缩包 / 封面 JPEG / 封面元数据 |
+| `GET/PATCH/DELETE` | `/api/v1/books/{id}/read-progress` | 读取 / 更新（`{page?, completed?}`）/ 删除进度 |
+
+### 书单与集合
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `GET/POST` | `/api/v1/readlists` | 书单列表（分页、搜索）/ 新建 `{name, summary?, bookIds, ordered?}` |
+| `GET/PATCH/DELETE` | `/api/v1/readlists/{id}` | 详情 / 修改（可改 `name/summary/bookIds/ordered`）/ 删除 |
+| `GET` | `/api/v1/readlists/{id}/books` | 书单内书籍（按书单顺序） |
+| `GET/PUT` | `/api/v1/readlists/{id}/read-progress/tachiyomi` | 书单 Tachiyomi 进度（`lastBookRead`、`lastReadContinuousIndex`） |
+| `GET/POST` | `/api/v1/collections` | 集合列表 / 新建 |
+| `GET/PATCH/DELETE` | `/api/v1/collections/{id}` | 详情 / 修改 / 删除 |
+| `GET` | `/api/v1/collections/{id}/series` | 集合内系列 |
+
+### OPDS 1.2
+
+| 路径 | 说明 |
+| --- | --- |
+| `/opds/v1.2/catalog` | 导航馈送：继续阅读、全部系列、资料库、书单、搜索 |
+| `/opds/v1.2/search` | OpenSearch 描述 |
+| `/opds/v1.2/series`（含 `?search=`，分页 50） | 系列列表 |
+| `/opds/v1.2/series/latest` | 最新系列 |
+| `/opds/v1.2/series/{id}` | 系列详情（书籍条目带 PSE 分页流） |
+| `/opds/v1.2/libraries`、`/libraries/{id}` | 资料库 |
+| `/opds/v1.2/books/latest` | 最新书籍 |
+| `/opds/v1.2/books/{id}/pages/{page}` | 页面图片流（PSE） |
+| `/opds/v1.2/keep-reading` | 继续阅读 |
+| `/opds/v1.2/readlists`、`/readlists/{id}` | 书单 |
+
+### Web UI
+
+`GET /` 返回内置单页应用（无构建步骤、无外部 CDN，离线可用）：登录页、首页（继续阅读 + 各资料库最近更新）、全部系列（搜索/筛选/排序）、系列详情（章节目录）、阅读器、书单、集合入口、管理后台（资料库、用户、扫描）、账号面板（改密、API 密钥）。图标与样式全部内嵌。
+
+---
+
+## 常见问题
+
+**扫不到漫画？**
+确认压缩包在资料库 root 之下（Docker 即 `/comics` 挂载的目录内），扩展名是 `.cbz/.zip/.cbr/.rar`，且不是以 `.` 开头的隐藏目录；随后在管理后台点一次"扫描"（或在启动时设置 `SCAN_ON_STARTUP=true`，或配置 `SCAN_INTERVAL_MINUTES`）。部分被忽略的文件（`Thumbs.db`、`__MACOSX` 等）属正常。
+
+**子文件夹没有变成章节？**
+章节 = **直接包含图片文件**的目录。像 `第1话/上/001.jpg` 这样中间还隔了一层，则 `第1话 / 上` 才是章节；`第1话/` 里如果没有直接放图片，它本身不会单独成章。把图片放到想作为一章的那一层目录即可。中文路径与 GBK 编码的 ZIP 文件名会自动处理；若压缩包本身损坏（warnings 会给出提示），请重新打包。
+
+**CBR 打不开 / 很慢？**
+CBR 由纯 Go 解码器读取。非固实 RAR 通常很快；固实（solid）RAR 每次翻页会重新解码，建议解压后重新压成 `.cbz`（ZIP）以获得最佳体验。
+
+**网页上图片裂开 / 某些页 400？**
+不支持的图片扩展名会被跳过，扫描结果里 `Warnings` 会提示；另外页号超出范围会返回 400，越界阅读请回到目录重新打开。
+
+**手机连接失败？**
+- 先用手机浏览器打开 `http://服务器IP:25600/api/v1/health`，应返回 `{"status":"UP"}`；打不开说明是网络/防火墙/端口映射问题；
+- 地址不要带末尾 `/`，也不要带 `/api`；
+- 确认账号是普通用户或管理员（都可以登录），密码正确；如果忘了密码，管理员可在网页"管理 → 用户"重置；若管理员自己忘了密码且没有其他管理员，只能删除 `data/komga.db` 重新初始化（会丢失进度与账号）；
+- 在浏览器里能打开、仅 Mihon 报 401：检查是否把邮箱填成了用户名，或密码里包含空格。
+
+**非管理员看不到资料库的 root？**
+这是有意的：`/api/v1/libraries` 列表对非管理员隐藏 `root` 字段，与 Komga 行为一致。
+
+**服务重启后登录失效？**
+会话保存在 SQLite 中（30 天有效），正常重启不会掉登录；清空 `data/` 或手动退出登录才会失效。每 10 分钟会清理过期会话。
+
+**怎么升级？**
+重新 `docker compose up -d --build` 即可，`data/` 与 `comics/` 都是挂载卷，数据不受影响。
+
+---
+
+## GitHub Actions 手动构建（GHCR）
+
+仓库已内置 `.github/workflows/docker-publish.yml`，它**只在手动触发时运行**（`workflow_dispatch`），push 代码、开 PR 都不会自动执行。工作流做三件事：
+
+1. `Vet and test`：`go vet ./...` + `go test ./...`；
+2. `Build and push image`：用 Buildx 构建 `linux/amd64` / `linux/arm64` 镜像（纯 Go 静态二进制，arm64 通过 QEMU 构建）；
+3. 推送到 GitHub Container Registry（`ghcr.io`），并写入 OCI 标签（标题、描述、源码仓库地址）。
+
+### 推送到 GitHub 后如何触发
+
+1. 先在本地把仓库推送到 GitHub（工作流文件必须在**默认分支**上，Actions 页面才会出现 Run workflow 按钮）；
+2. 打开仓库页面 → **Actions** → 左侧选择 **Build and Push Docker Image** → 右上角 **Run workflow**；
+3. 填写参数后点绿色 **Run workflow**：
+
+   | 参数 | 默认值 | 说明 |
+   | --- | --- | --- |
+   | `tag` | `latest` | 要推送的镜像标签；发版可填 `v0.1.0`，之后可再用别的 tag 手动跑一次 |
+   | `platforms` | `linux/amd64,linux/arm64` | 构建的目标平台（逗号分隔）；只要 x86 就改成 `linux/amd64` |
+   | `push` | 勾选 | 勾选 = 推送到 GHCR；取消勾选只验证能否构建成功，不推送任何东西 |
+
+4. 等两个 job 变绿，在本次运行的 Summary 里可以看到最终镜像名与标签（除 `tag` 外每次还会额外打一个 `sha-<短提交号>` 标签）。
+5. 也可以用命令行触发（需安装并登录 `gh`）：
+   ```bash
+   gh workflow run docker-publish.yml -f tag=latest -f platforms=linux/amd64,linux/arm64 -f push=true
+   gh run list --workflow=docker-publish.yml
+   ```
+6. 该工作流没有 `push` / `pull_request` 等自动触发器，因此永远不会自动运行；想临时停用也可以在 Actions 页面右上角 `...` → **Disable workflow**。
+
+### 拉取与使用 GHCR 镜像
+
+镜像名固定为 `ghcr.io/<owner>/<repo>`，`owner` 和 `repo` 会由工作流自动转成小写（GHCR 要求），例如 GitHub 用户名 `Alice`、仓库 `Komga` → `ghcr.io/alice/komga`。
+
+```bash
+# 公开包：直接拉取
+docker pull ghcr.io/alice/komga:latest
+
+# 私有包：先登录（用带 read:packages 权限的 PAT，密码处填 token）
+echo <你的PAT> | docker login ghcr.io -u <GitHub用户名> --password-stdin
+```
+
+在 `docker-compose.yml` 中把 `build:` 换成 `image:` 即可直接使用云端镜像（其余 `environment` / `volumes` / `ports` 不变）：
+
+```yaml
+services:
+  komga-lite:
+    image: ghcr.io/alice/komga:latest
+    restart: unless-stopped
+    ports:
+      - "25600:25600"
+    volumes:
+      - ./data:/data
+      - ./comics:/comics
+```
+
+> **包可见性**：即使仓库是公开的，新推上去的 GHCR 包默认仍是 **Private**。若想匿名 `docker pull`：GitHub → 个人主页（或组织页）→ **Packages** → 点进 `komga` 包 → **Package settings** → Danger Zone → **Change visibility** → Public。
+> 若构建日志报 `permission_denied: write_package`，检查组织是否禁止了 package 写入，或仓库 Settings → Actions → General 的 Workflow permissions 设置。
+
+### 上传前检查与推送命令
+
+```bash
+# 仓库里只应有源码与配置；data/、comics/、*.db 等已被 .gitignore 忽略
+git init
+git add .
+git commit -m "Initial commit: Komga Lite"
+git branch -M main
+git remote add origin https://github.com/<你>/<仓库>.git
+git push -u origin main
+```
+
+- 不要提交 `data/`（数据库、密码文件）和 `comics/`（你的漫画），`.gitignore` 已排除；
+- `.dockerignore` 已排除 `.git`、`.github`、`.workbuddy`、`data/`、`comics/` 等，构建上下文不会带上无关文件；
+- 工作流文件：`.github/workflows/docker-publish.yml`。
+
+---
+
+## 开发与测试
+
+```bash
+# 构建全部
+go build ./...
+
+# 静态检查
+go vet ./...
+
+# 测试（协议流程、章节拆分、重扫软删除、自然排序等）
+go test ./...
+
+# 交叉编译 Linux 静态二进制（Docker 里做的事）
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o komga-lite ./cmd/komga-lite
+```
+
+目录结构：
+
+```
+.github/workflows/docker-publish.yml  手动触发：测试 → 构建多平台镜像 → 推送 GHCR
+cmd/komga-lite/        入口（flag/env 解析、初始化管理员、优雅退出）
+internal/archive/      ZIP/CBZ、RAR/CBR 读取，GBK 文件名修复，自然排序与编号解析
+internal/scanner/      扫描目录、将压缩包按图片目录切成章节、增量复用与软删除
+internal/store/        SQLite（modernc.org/sqlite，纯 Go），事务化 ApplyScan，进度/用户/书单/集合
+internal/model/        领域模型与 ID 生成（确定性 base32 ID）
+internal/imageutil/    缩略图（2:3 裁切、JPEG）与占位封面生成
+internal/api/          Komga REST v1/v2、鉴权中间件、OPDS 1.2、端到端测试
+internal/web/          go:embed 的 Web UI（原生 JS/CSS，无构建）
+```
+
+主要依赖：`modernc.org/sqlite`、`golang.org/x/crypto`（bcrypt）、`golang.org/x/image`（webp 解码、缩放）、`golang.org/x/text`（GB18030）、`github.com/nwaples/rardecode/v2`（RAR）。
+
+设计说明：章节/系列的 ID 由"资料库 + 压缩包相对路径 + 章节目录"做确定性哈希得到（26 字符 base32 字符串，与 Komga 的 ID 形态一致），因此重扫、移动/恢复文件后 ID 与阅读进度都能保持稳定；扫描器对未变化的压缩包（大小 + mtime 相同）直接复用旧记录，只重新打开变化的压缩包。

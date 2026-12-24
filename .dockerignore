@@ -1,0 +1,14 @@
+.git
+.github
+.workbuddy
+data
+data/
+comics
+comics/
+*.db
+*.db-shm
+*.db-wal
+*.exe
+komga-lite
+initial-admin-password.txt
+docker-compose.override.yml

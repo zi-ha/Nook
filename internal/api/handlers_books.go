@@ -1,0 +1,383 @@
+package api
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"komga-lite/internal/archive"
+	"komga-lite/internal/model"
+	"komga-lite/internal/store"
+)
+
+func boolPtr(b bool) *bool { return &b }
+
+type bookFilter struct {
+	search     string
+	libraryIDs []string
+	readStatus []string
+	seriesID   string
+}
+
+func (s *Server) filterBooks(r *http.Request, searchOverride string) ([]*model.Book, map[string]*model.Progress, error) {
+	u := userFrom(r)
+	books, err := s.store.ListBooks("", "", "", boolPtr(false))
+	if err != nil {
+		return nil, nil, err
+	}
+	progress, err := s.store.ListProgress(u.ID)
+	if err != nil {
+		return nil, nil, err
+	}
+	f := bookFilter{
+		search:     queryOne(r, "search", ""),
+		libraryIDs: multiQuery(r, "library_id"),
+		readStatus: multiQuery(r, "read_status"),
+		seriesID:   queryOne(r, "series_id", ""),
+	}
+	if searchOverride != "" {
+		f.search = searchOverride
+	}
+	out := make([]*model.Book, 0, len(books))
+	for _, b := range books {
+		if len(f.libraryIDs) > 0 && !containsFold(f.libraryIDs, b.LibraryID) {
+			continue
+		}
+		if f.seriesID != "" && b.SeriesID != f.seriesID {
+			continue
+		}
+		if f.search != "" && !matchesSearch(f.search, b.Name, b.Title, b.ArchiveName, b.ArchivePath, b.SeriesTitle) {
+			continue
+		}
+		out = append(out, b)
+	}
+	out = filterBooksByReadStatus(out, progress, f.readStatus)
+	return out, progress, nil
+}
+
+func (s *Server) handleListBooks(w http.ResponseWriter, r *http.Request) {
+	books, progress, err := s.filterBooks(r, "")
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "Could not load books")
+		return
+	}
+	field, desc := parseSort(r, "metadata.numberSort", "asc")
+	if r.URL.Query().Get("sort") == "" {
+		field, desc = "name", false
+	}
+	sortBooks(books, progress, field, desc)
+	page, size, unpaged := pageParams(r)
+	items := make([]bookDTO, 0, len(books))
+	for _, b := range books {
+		items = append(items, bookToDTO(b, progress[b.ID]))
+	}
+	writeJSON(w, http.StatusOK, paginate(items, page, size, unpaged))
+}
+
+func (s *Server) handleListBooksPost(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		FullTextSearch string `json:"fullTextSearch"`
+		Search         string `json:"search"`
+	}
+	_ = decodeJSON(r, &body)
+	search := body.FullTextSearch
+	if search == "" {
+		search = body.Search
+	}
+	books, progress, err := s.filterBooks(r, search)
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "Could not load books")
+		return
+	}
+	field, desc := parseSort(r, "name", "asc")
+	sortBooks(books, progress, field, desc)
+	page, size, unpaged := pageParams(r)
+	items := make([]bookDTO, 0, len(books))
+	for _, b := range books {
+		items = append(items, bookToDTO(b, progress[b.ID]))
+	}
+	writeJSON(w, http.StatusOK, paginate(items, page, size, unpaged))
+}
+
+func (s *Server) handleLatestBooks(w http.ResponseWriter, r *http.Request) {
+	books, progress, err := s.filterBooks(r, "")
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "Could not load books")
+		return
+	}
+	field, desc := parseSort(r, "createdDate", "desc")
+	sortBooks(books, progress, field, desc)
+	page, size, unpaged := pageParams(r)
+	items := make([]bookDTO, 0, len(books))
+	for _, b := range books {
+		items = append(items, bookToDTO(b, progress[b.ID]))
+	}
+	writeJSON(w, http.StatusOK, paginate(items, page, size, unpaged))
+}
+
+// handleOnDeckBooks returns in-progress books (most recently read first), which
+// is also what the web UI shows as "continue reading".
+func (s *Server) handleOnDeckBooks(w http.ResponseWriter, r *http.Request) {
+	books, progress, err := s.filterBooks(r, "")
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "Could not load books")
+		return
+	}
+	var inProgress []*model.Book
+	for _, b := range books {
+		if p := progress[b.ID]; p != nil && !p.Completed {
+			inProgress = append(inProgress, b)
+		}
+	}
+	sortBooks(inProgress, progress, "readProgress.readDate", true)
+	page, size, unpaged := pageParams(r)
+	items := make([]bookDTO, 0, len(inProgress))
+	for _, b := range inProgress {
+		items = append(items, bookToDTO(b, progress[b.ID]))
+	}
+	writeJSON(w, http.StatusOK, paginate(items, page, size, unpaged))
+}
+
+func (s *Server) getLiveBook(id string) (*model.Book, error) {
+	b, err := s.store.GetBook(id)
+	if err != nil {
+		return nil, err
+	}
+	if b.Deleted {
+		return nil, store.ErrNotFound
+	}
+	return b, nil
+}
+
+func (s *Server) handleGetBook(w http.ResponseWriter, r *http.Request) {
+	u := userFrom(r)
+	b, err := s.getLiveBook(r.PathValue("id"))
+	if err != nil {
+		writeStoreError(w, r, err)
+		return
+	}
+	p, _ := s.store.GetProgress(u.ID, b.ID)
+	writeJSON(w, http.StatusOK, bookToDTO(b, p))
+}
+
+func (s *Server) handleAdjacentBook(w http.ResponseWriter, r *http.Request, offset int) {
+	u := userFrom(r)
+	b, err := s.getLiveBook(r.PathValue("id"))
+	if err != nil {
+		writeStoreError(w, r, err)
+		return
+	}
+	all, err := s.store.ListBooks("", b.SeriesID, "", boolPtr(false))
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "Could not load books")
+		return
+	}
+	idx := -1
+	for i, x := range all {
+		if x.ID == b.ID {
+			idx = i
+			break
+		}
+	}
+	j := idx + offset
+	if idx < 0 || j < 0 || j >= len(all) {
+		writeError(w, r, http.StatusNotFound, "No adjacent book")
+		return
+	}
+	p, _ := s.store.GetProgress(u.ID, all[j].ID)
+	writeJSON(w, http.StatusOK, bookToDTO(all[j], p))
+}
+
+func (s *Server) handlePreviousBook(w http.ResponseWriter, r *http.Request) {
+	s.handleAdjacentBook(w, r, -1)
+}
+
+func (s *Server) handleNextBook(w http.ResponseWriter, r *http.Request) {
+	s.handleAdjacentBook(w, r, 1)
+}
+
+func (s *Server) handleBookPages(w http.ResponseWriter, r *http.Request) {
+	b, err := s.getLiveBook(r.PathValue("id"))
+	if err != nil {
+		writeStoreError(w, r, err)
+		return
+	}
+	pages, err := s.store.GetBookPages(b.ID)
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "Could not load pages")
+		return
+	}
+	writeJSON(w, http.StatusOK, pagesToDTO(pages))
+}
+
+func (s *Server) handleBookPage(w http.ResponseWriter, r *http.Request) {
+	num, err := strconv.Atoi(r.PathValue("pageNumber"))
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "Invalid page number")
+		return
+	}
+	zeroBased := queryBool(r, "zero_based")
+	if zeroBased {
+		num++
+	}
+	s.serveBookPage(w, r, r.PathValue("id"), num)
+}
+
+// serveBookPage streams a single page; shared by the REST and OPDS handlers.
+func (s *Server) serveBookPage(w http.ResponseWriter, r *http.Request, bookID string, num int) {
+	b, err := s.getLiveBook(bookID)
+	if err != nil {
+		writeStoreError(w, r, err)
+		return
+	}
+	if num < 1 || num > b.PageCount {
+		writeError(w, r, http.StatusBadRequest, "Page number does not exist")
+		return
+	}
+	pages, err := s.store.GetBookPages(b.ID)
+	if err != nil || num > len(pages) {
+		writeError(w, r, http.StatusNotFound, "Page not found")
+		return
+	}
+	pg := pages[num-1]
+	lib, err := s.store.GetLibrary(b.LibraryID)
+	if err != nil {
+		writeError(w, r, http.StatusNotFound, "Library not found")
+		return
+	}
+	etag := fmt.Sprintf(`"%s-%d-%d"`, b.ID, num, b.FileMtime)
+	w.Header().Set("ETag", etag)
+	if inm := r.Header.Get("If-None-Match"); inm != "" && strings.Contains(inm, etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	abs := filepath.Join(lib.Root, filepath.FromSlash(b.ArchivePath))
+	a, err := archive.Open(abs)
+	if err != nil {
+		writeError(w, r, http.StatusNotFound, "Archive is not readable")
+		return
+	}
+	defer a.Close()
+	rc, err := a.Open(pg.EntryName)
+	if err != nil {
+		writeError(w, r, http.StatusNotFound, "Page entry is missing from archive")
+		return
+	}
+	defer rc.Close()
+	w.Header().Set("Content-Type", pg.MediaType)
+	if pg.SizeBytes > 0 {
+		w.Header().Set("Content-Length", strconv.FormatInt(pg.SizeBytes, 10))
+	}
+	w.Header().Set("Cache-Control", "private, max-age=86400")
+	w.Header().Set("Content-Disposition", "inline; filename*=UTF-8''"+url.PathEscape(pg.FileName))
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
+	_, _ = io.Copy(w, rc)
+}
+
+func (s *Server) handleBookFile(w http.ResponseWriter, r *http.Request) {
+	b, err := s.getLiveBook(r.PathValue("id"))
+	if err != nil {
+		writeStoreError(w, r, err)
+		return
+	}
+	lib, err := s.store.GetLibrary(b.LibraryID)
+	if err != nil {
+		writeStoreError(w, r, err)
+		return
+	}
+	abs := filepath.Join(lib.Root, filepath.FromSlash(b.ArchivePath))
+	fi, err := os.Stat(abs)
+	if err != nil {
+		writeError(w, r, http.StatusNotFound, "Archive file not found")
+		return
+	}
+	f, err := os.Open(abs)
+	if err != nil {
+		writeError(w, r, http.StatusNotFound, "Archive file not found")
+		return
+	}
+	defer f.Close()
+	w.Header().Set("Content-Type", b.MediaType)
+	w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+url.PathEscape(b.ArchiveName+filepath.Ext(b.ArchiveName)))
+	http.ServeContent(w, r, b.ArchiveName, fi.ModTime(), f)
+}
+
+func (s *Server) handleGetBookProgress(w http.ResponseWriter, r *http.Request) {
+	u := userFrom(r)
+	b, err := s.getLiveBook(r.PathValue("id"))
+	if err != nil {
+		writeStoreError(w, r, err)
+		return
+	}
+	p, err := s.store.GetProgress(u.ID, b.ID)
+	if err != nil {
+		writeError(w, r, http.StatusNotFound, "No read progress")
+		return
+	}
+	writeJSON(w, http.StatusOK, progressToDTO(p))
+}
+
+func (s *Server) handleSetBookProgress(w http.ResponseWriter, r *http.Request) {
+	u := userFrom(r)
+	b, err := s.getLiveBook(r.PathValue("id"))
+	if err != nil {
+		writeStoreError(w, r, err)
+		return
+	}
+	var req struct {
+		Page      *int  `json:"page"`
+		Completed *bool `json:"completed"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, r, http.StatusBadRequest, "Invalid JSON body")
+		return
+	}
+	if req.Page == nil && (req.Completed == nil || !*req.Completed) {
+		writeError(w, r, http.StatusBadRequest, "page must be specified when completed is not true")
+		return
+	}
+	devID := strings.TrimSpace(r.Header.Get("X-Device-Id"))
+	devName := strings.TrimSpace(r.Header.Get("X-Device-Name"))
+	if req.Completed != nil && *req.Completed {
+		err = s.store.MarkCompleted(u.ID, b.ID)
+	} else {
+		page := *req.Page
+		if page < 1 || page > b.PageCount {
+			writeError(w, r, http.StatusBadRequest, fmt.Sprintf("page must be between 1 and %d", b.PageCount))
+			return
+		}
+		err = s.store.SetProgress(u.ID, b.ID, page, false, devID, devName)
+	}
+	if err != nil {
+		if errors.Is(err, store.ErrInvalid) {
+			writeError(w, r, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeError(w, r, http.StatusInternalServerError, "Could not save read progress")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleDeleteBookProgress(w http.ResponseWriter, r *http.Request) {
+	u := userFrom(r)
+	b, err := s.getLiveBook(r.PathValue("id"))
+	if err != nil {
+		writeStoreError(w, r, err)
+		return
+	}
+	if err := s.store.DeleteProgress(u.ID, b.ID); err != nil {
+		writeError(w, r, http.StatusInternalServerError, "Could not reset read progress")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}

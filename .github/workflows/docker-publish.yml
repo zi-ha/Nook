@@ -1,0 +1,134 @@
+name: Build and Push Docker Image
+
+# 仅手动触发（不会在 push / PR 时自动运行）：
+#   仓库页面 → Actions → 左侧 "Build and Push Docker Image" → Run workflow
+#   或命令行：gh workflow run docker-publish.yml -f tag=v0.1.0
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "镜像标签（如 latest、v0.1.0）"
+        required: true
+        default: "latest"
+        type: string
+      platforms:
+        description: "构建目标平台（逗号分隔）"
+        required: true
+        default: "linux/amd64,linux/arm64"
+        type: string
+      push:
+        description: "是否推送到 GitHub Container Registry（取消勾选则只验证构建，不推送）"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: docker-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  test:
+    name: Vet and test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test ./...
+
+  build-and-push:
+    name: Build and push image
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # GHCR 要求镜像路径全小写：ghcr.io/<owner>/<repo>
+      - name: Compute image name
+        id: image
+        env:
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: |
+          owner=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          repo=$(printf '%s' "$REPO_NAME" | tr '[:upper:]' '[:lower:]')
+          echo "name=${REGISTRY}/${owner}/${repo}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        if: contains(inputs.platforms, 'arm')
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: inputs.push
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.image.outputs.name }}
+          tags: |
+            type=raw,value=${{ inputs.tag }}
+            type=sha,prefix=sha-,format=short
+          labels: |
+            org.opencontainers.image.title=Komga Lite
+            org.opencontainers.image.description=Komga-compatible self-hosted manga server with archive subfolder chapters
+            org.opencontainers.image.url=https://github.com/${{ github.repository }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ inputs.platforms }}
+          push: ${{ inputs.push }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ inputs.tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Write workflow summary
+        if: always()
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+          PUSHED: ${{ inputs.push }}
+        run: |
+          {
+            echo "## Docker image"
+            echo ""
+            echo "- 镜像：\`${{ steps.image.outputs.name }}\`"
+            echo "- 推送：\`${PUSHED}\`"
+            echo "- 平台：\`${{ inputs.platforms }}\`"
+            echo ""
+            echo "标签："
+            echo '```'
+            echo "${IMAGE_TAGS}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
