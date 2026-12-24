@@ -846,3 +846,156 @@ func TestArchiveSingleBookModel(t *testing.T) {
 		t.Fatalf("root-only book should have no internal chapters: %+v", noChapters)
 	}
 }
+
+// TestKomgaWebPubManifest verifies the Komga-compatible WebPub/DiViNa manifest:
+// an archive is still one book, but just like a Komga EPUB its table of
+// contents (toc) exposes the folders inside the volume as jump targets.
+func TestKomgaWebPubManifest(t *testing.T) {
+	e := setup(t)
+	all := getSeries(e, e.admin)
+	var mainSeries seriesT
+	for _, s := range all {
+		if s.Name == "测试漫画" {
+			mainSeries = s
+		}
+	}
+	if mainSeries.ID == "" {
+		t.Fatal("测试漫画 series missing")
+	}
+	var v01 bookT
+	for _, b := range getBooks(e, e.admin, mainSeries.ID) {
+		if b.Name == "v01" {
+			v01 = b
+		}
+	}
+	if v01.ID == "" {
+		t.Fatal("v01 book missing")
+	}
+
+	status, body, hdr := e.do(e.admin, "GET", "/api/v1/books/"+v01.ID+"/manifest", nil)
+	if status != 200 {
+		t.Fatalf("manifest: %d %s", status, body)
+	}
+	if ct := hdr.Get("Content-Type"); !strings.HasPrefix(ct, "application/divina+json") {
+		t.Fatalf("manifest content type=%q, want application/divina+json", ct)
+	}
+	var m struct {
+		Context  string `json:"@context"`
+		Metadata struct {
+			Title              string `json:"title"`
+			NumberOfPages      int    `json:"numberOfPages"`
+			ConformsTo         string `json:"conformsTo"`
+			ReadingProgression string `json:"readingProgression"`
+			BelongsTo          struct {
+				Series []struct {
+					Name     string  `json:"name"`
+					Position float64 `json:"position"`
+				} `json:"series"`
+			} `json:"belongsTo"`
+		} `json:"metadata"`
+		Links []struct {
+			Rel  string `json:"rel"`
+			Href string `json:"href"`
+			Type string `json:"type"`
+		} `json:"links"`
+		ReadingOrder []struct {
+			Href string `json:"href"`
+			Type string `json:"type"`
+		} `json:"readingOrder"`
+		Resources []struct {
+			Href string `json:"href"`
+		} `json:"resources"`
+		Toc []struct {
+			Title    string            `json:"title"`
+			Href     string            `json:"href"`
+			Type     string            `json:"type"`
+			Children []json.RawMessage `json:"children"`
+		} `json:"toc"`
+	}
+	checkJSON(t, body, &m)
+	if m.Context != "https://readium.org/webpub-manifest/context.jsonld" {
+		t.Errorf("context=%q", m.Context)
+	}
+	if m.Metadata.Title != "v01" || m.Metadata.NumberOfPages != 4 {
+		t.Errorf("metadata=%+v", m.Metadata)
+	}
+	if m.Metadata.ConformsTo != "https://readium.org/webpub-manifest/profiles/divina" {
+		t.Errorf("conformsTo=%q", m.Metadata.ConformsTo)
+	}
+	if m.Metadata.ReadingProgression != "ltr" {
+		t.Errorf("readingProgression=%q", m.Metadata.ReadingProgression)
+	}
+	if len(m.Metadata.BelongsTo.Series) != 1 || m.Metadata.BelongsTo.Series[0].Name != "测试漫画" {
+		t.Errorf("belongsTo=%+v", m.Metadata.BelongsTo)
+	}
+	if len(m.Links) < 2 || m.Links[0].Rel != "self" || !strings.HasSuffix(m.Links[0].Href, "/api/v1/books/"+v01.ID+"/manifest") || m.Links[0].Type != "application/divina+json" {
+		t.Errorf("links=%+v", m.Links)
+	}
+	if m.Links[1].Rel != "http://opds-spec.org/acquisition" || !strings.HasSuffix(m.Links[1].Href, "/api/v1/books/"+v01.ID+"/file") {
+		t.Errorf("acquisition link=%+v", m.Links[1])
+	}
+	if len(m.ReadingOrder) != 4 ||
+		!strings.HasSuffix(m.ReadingOrder[0].Href, "/api/v1/books/"+v01.ID+"/pages/1?contentNegotiation=false") ||
+		!strings.HasSuffix(m.ReadingOrder[3].Href, "/api/v1/books/"+v01.ID+"/pages/4?contentNegotiation=false") ||
+		m.ReadingOrder[0].Type != "image/png" {
+		t.Errorf("readingOrder=%+v", m.ReadingOrder)
+	}
+	if len(m.Resources) != 1 || !strings.HasSuffix(m.Resources[0].Href, "/api/v1/books/"+v01.ID+"/thumbnail") {
+		t.Errorf("resources=%+v", m.Resources)
+	}
+	// Same chapter ranges as /chapters: 第1话 p1-2, 第2话 p3, 第3话 p4.
+	wantTitles := []string{"第1话", "第2话", "第3话"}
+	wantPages := []string{"/pages/1?", "/pages/3?", "/pages/4?"}
+	if len(m.Toc) != len(wantTitles) {
+		t.Fatalf("toc=%+v", m.Toc)
+	}
+	for i, c := range m.Toc {
+		if c.Title != wantTitles[i] || !strings.Contains(c.Href, "/api/v1/books/"+v01.ID+wantPages[i]) || c.Type != "image/png" || c.Children == nil || len(c.Children) != 0 {
+			t.Errorf("toc[%d]=%+v", i, c)
+		}
+	}
+
+	// Format-specific endpoint mirrors the generic manifest; a non-admin
+	// reader can open it too.
+	status, body, hdr = e.do(e.alice, "GET", "/api/v1/books/"+v01.ID+"/manifest/divina", nil)
+	if status != 200 || !strings.HasPrefix(hdr.Get("Content-Type"), "application/divina+json") {
+		t.Fatalf("manifest/divina: %d ct=%q %s", status, hdr.Get("Content-Type"), body)
+	}
+	var md struct {
+		Toc []struct {
+			Title string `json:"title"`
+		} `json:"toc"`
+	}
+	checkJSON(t, body, &md)
+	if len(md.Toc) != 3 || md.Toc[0].Title != "第1话" {
+		t.Errorf("manifest/divina toc=%+v", md.Toc)
+	}
+
+	// Archives are not EPUB/PDF, so those profile endpoints answer 400 like
+	// Komga does for incompatible profiles.
+	for _, ep := range []string{"epub", "pdf"} {
+		status, body, _ = e.do(e.admin, "GET", "/api/v1/books/"+v01.ID+"/manifest/"+ep, nil)
+		if status != 400 || !strings.Contains(string(body), "not compatible with requested profile") {
+			t.Errorf("manifest/%s: %d %s", ep, status, body)
+		}
+	}
+
+	// A book with no internal folders has an empty (but present) toc.
+	var v02 bookT
+	for _, b := range getBooks(e, e.admin, mainSeries.ID) {
+		if b.Name == "v02" {
+			v02 = b
+		}
+	}
+	status, body, _ = e.do(e.admin, "GET", "/api/v1/books/"+v02.ID+"/manifest", nil)
+	if status != 200 {
+		t.Fatalf("manifest of v02: %d %s", status, body)
+	}
+	var m2 struct {
+		Toc []json.RawMessage `json:"toc"`
+	}
+	checkJSON(t, body, &m2)
+	if m2.Toc == nil || len(m2.Toc) != 0 {
+		t.Fatalf("v02 toc should be empty array, got %s", body)
+	}
+}

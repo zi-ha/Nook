@@ -1713,6 +1713,34 @@
     else location.replace(target);
   }
 
+  // Komga's EPUB reader gets its table of contents from the WebPub manifest
+  // (`toc`). Nook exposes the same for archives, so the reader reads chapters
+  // from the manifest first and only falls back to the legacy endpoint.
+  function chaptersFromToc(toc, totalPages) {
+    if (!Array.isArray(toc)) return [];
+    const raw = [];
+    const walk = (items) => {
+      for (const it of items || []) {
+        const m = String((it && it.href) || '').match(/\/pages\/(\d+)/);
+        if (it && it.title && m) raw.push({ title: String(it.title), startPage: Number(m[1]) });
+        if (it && Array.isArray(it.children) && it.children.length) walk(it.children);
+      }
+    };
+    walk(toc);
+    raw.sort((a, b) => a.startPage - b.startPage);
+    const uniq = [];
+    for (const c of raw) {
+      if (!uniq.length || uniq[uniq.length - 1].startPage !== c.startPage) uniq.push(c);
+    }
+    if (uniq.length < 2) return [];
+    const total = Math.max(1, Number(totalPages) || 1);
+    return uniq.map((c, i) => {
+      const start = clamp(c.startPage, 1, total);
+      const end = i + 1 < uniq.length ? clamp(uniq[i + 1].startPage, start + 1, total + 1) : total + 1;
+      return { index: i, title: c.title, startPage: start, pageCount: Math.max(1, end - start) };
+    });
+  }
+
   async function openReader(bookId, seq) {
     teardownReader();
     document.body.classList.add('reader-open');
@@ -1720,14 +1748,18 @@
     let book, books, pages, chapters;
     try {
       book = await api(`/api/v1/books/${enc(bookId)}`);
-      const [bp, pg, ch] = await Promise.all([
+      const [bp, pg, mf] = await Promise.all([
         api(`/api/v1/series/${enc(book.seriesId)}/books?unpaged=true&deleted=false&media_status=READY`),
         api(`/api/v1/books/${enc(bookId)}/pages`),
-        api(`/api/v1/books/${enc(bookId)}/chapters`).catch(() => []),
+        api(`/api/v1/books/${enc(bookId)}/manifest`).catch(() => null),
       ]);
       books = bp.content || [];
       pages = pg || [];
-      chapters = Array.isArray(ch) ? ch : [];
+      chapters = chaptersFromToc(mf && mf.toc, pages.length);
+      if (!chapters.length) {
+        const ch = await api(`/api/v1/books/${enc(bookId)}/chapters`).catch(() => []);
+        chapters = Array.isArray(ch) ? ch : [];
+      }
     } catch (e) {
       if (seq !== routeSeq) return;
       readerRoot.innerHTML = `<div class="reader"><div style="margin:auto;text-align:center;padding:28px;max-width:420px">

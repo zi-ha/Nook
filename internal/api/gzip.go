@@ -45,6 +45,7 @@ func compressibleType(ct string) bool {
 	}
 	switch {
 	case strings.HasPrefix(ct, "application/json"),
+		strings.Contains(ct, "+json"),
 		strings.HasPrefix(ct, "text/"),
 		strings.HasPrefix(ct, "application/atom+xml"),
 		strings.HasPrefix(ct, "application/xml"),
