@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"errors"
 	"flag"
 	"fmt"
@@ -16,8 +14,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-
-	"golang.org/x/crypto/bcrypt"
 
 	"nook/internal/api"
 	"nook/internal/scanner"
@@ -53,15 +49,6 @@ func envInt(key string, def int) int {
 	return n
 }
 
-func randomPassword() string {
-	b := make([]byte, 12)
-	if _, err := rand.Read(b); err != nil {
-		return "nook-" + strconv.FormatInt(time.Now().UnixNano(), 36)
-	}
-	s := base64.RawURLEncoding.EncodeToString(b)
-	return s[:14]
-}
-
 func main() {
 	var (
 		port      = flag.Int("port", envInt("PORT", 25600), "HTTP listen port")
@@ -69,8 +56,6 @@ func main() {
 		dataDir   = flag.String("data-dir", env("DATA_DIR", "./data"), "directory for database and thumbnails")
 		libDir    = flag.String("library-dir", env("LIBRARY_DIR", ""), "optional comics directory; a library is created automatically if missing")
 		libName   = flag.String("library-name", env("LIBRARY_NAME", "漫画库"), "name of the auto-created library")
-		adminMail = flag.String("admin-email", env("ADMIN_EMAIL", "admin@example.com"), "initial admin email (first run only)")
-		adminPass = flag.String("admin-password", env("ADMIN_PASSWORD", ""), "initial admin password (first run only; auto-generated when empty)")
 		scanStart = flag.Bool("scan-on-startup", envBool("SCAN_ON_STARTUP", false), "scan libraries in the background at startup")
 		scanEvery = flag.Int("scan-interval-minutes", envInt("SCAN_INTERVAL_MINUTES", 0), "periodic rescan interval in minutes (0 disables)")
 		autoLib   = flag.Bool("auto-library", envBool("AUTO_LIBRARY", env("LIBRARY_DIR", "") != ""), "automatically create a library for LIBRARY_DIR when no library with that root exists")
@@ -115,41 +100,6 @@ func main() {
 		Version:      version,
 		ScanInterval: time.Duration(*scanEvery) * time.Minute,
 	})
-
-	// Initial admin bootstrap.
-	users, err := st.CountUsers()
-	if err != nil {
-		log.Fatalf("cannot inspect users: %v", err)
-	}
-	if users == 0 {
-		email := strings.TrimSpace(*adminMail)
-		if email == "" {
-			email = "admin@example.com"
-		}
-		pass := *adminPass
-		generated := false
-		if pass == "" {
-			pass = randomPassword()
-			generated = true
-		}
-		if len(pass) < 6 {
-			log.Fatalf("ADMIN_PASSWORD must be at least 6 characters")
-		}
-		hash, err := bcrypt.GenerateFromPassword([]byte(pass), bcrypt.DefaultCost)
-		if err != nil {
-			log.Fatalf("cannot hash admin password: %v", err)
-		}
-		if _, err := st.CreateUser(email, string(hash), []string{"ADMIN"}); err != nil {
-			log.Fatalf("cannot create admin user: %v", err)
-		}
-		log.Printf("Created initial admin account: %s", email)
-		if generated {
-			pwFile := filepath.Join(dataAbs, "initial-admin-password.txt")
-			_ = os.WriteFile(pwFile, []byte(pass+"\n"), 0o600)
-			log.Printf("Generated admin password: %s", pass)
-			log.Printf("(also saved to %s — change it after first login)", pwFile)
-		}
-	}
 
 	// Auto library for Docker volume mount.
 	if *autoLib && strings.TrimSpace(*libDir) != "" {

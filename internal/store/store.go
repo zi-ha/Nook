@@ -18,9 +18,10 @@ import (
 )
 
 var (
-	ErrNotFound = errors.New("not found")
-	ErrConflict = errors.New("already exists")
-	ErrInvalid  = errors.New("invalid input")
+	ErrNotFound           = errors.New("not found")
+	ErrConflict           = errors.New("already exists")
+	ErrInvalid            = errors.New("invalid input")
+	ErrAlreadyInitialized = errors.New("already initialized")
 )
 
 type Store struct {
@@ -379,6 +380,39 @@ func (s *Store) CreateUser(email, passwordHash string, roles []string) (*model.U
 		if isUniqueErr(err) {
 			return nil, fmt.Errorf("%w: a user with this email already exists", ErrConflict)
 		}
+		return nil, err
+	}
+	return u, nil
+}
+
+// CreateInitialAdmin creates the first administrator account, but only while
+// the users table is empty. The check and insert share one transaction so the
+// first-run setup endpoint cannot be used to create extra accounts or race
+// itself into two "initial" admins.
+func (s *Store) CreateInitialAdmin(email, passwordHash string) (*model.User, error) {
+	email = strings.ToLower(strings.TrimSpace(email))
+	if email == "" || !strings.Contains(email, "@") {
+		return nil, fmt.Errorf("%w: invalid email", ErrInvalid)
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var n int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&n); err != nil {
+		return nil, err
+	}
+	if n > 0 {
+		return nil, ErrAlreadyInitialized
+	}
+	now := Now()
+	u := &model.User{ID: model.NewID(), Email: email, PasswordHash: passwordHash, Roles: []string{"ADMIN"}, CreatedAt: now, UpdatedAt: now}
+	if _, err := tx.Exec(`INSERT INTO users (id,email,password_hash,roles,created_at,updated_at) VALUES (?,?,?,?,?,?)`,
+		u.ID, u.Email, u.PasswordHash, joinRoles(u.Roles), u.CreatedAt, u.UpdatedAt); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return u, nil

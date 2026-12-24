@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"log"
 	"net/http"
 	"os"
@@ -146,6 +147,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
 	mux.HandleFunc("GET /api/v1/server/info", s.handleServerInfo)
 	mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
+	mux.HandleFunc("POST /api/v1/auth/setup", s.handleSetup)
 	mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
 	mux.HandleFunc("POST /api/v1/auth/password", s.handleChangeOwnPassword)
 	mux.HandleFunc("POST /login", s.handleFormLogin)
@@ -311,7 +313,7 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 
 func isPublicPath(p string) bool {
 	switch p {
-	case "/api/v1/health", "/api/v1/server/info", "/api/v1/auth/login", "/api/v1/auth/logout", "/api/v1/auth/password", "/login":
+	case "/api/v1/health", "/api/v1/server/info", "/api/v1/auth/login", "/api/v1/auth/setup", "/api/v1/auth/logout", "/api/v1/auth/password", "/login":
 		return true
 	}
 	return false
@@ -414,6 +416,58 @@ func (s *Server) handleNoContentAccepted(w http.ResponseWriter, r *http.Request)
 }
 
 // --- login / sessions ---
+
+// handleSetup creates the first administrator account from the web UI. It is
+// available only on a fresh instance; once any user exists it returns 409 so
+// it can never be used to register additional accounts.
+func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, r, http.StatusBadRequest, "Invalid JSON body")
+		return
+	}
+	req.Email = strings.TrimSpace(req.Email)
+	if !strings.Contains(req.Email, "@") {
+		writeError(w, r, http.StatusBadRequest, "Please enter a valid email address")
+		return
+	}
+	if len(req.Password) < 6 {
+		writeError(w, r, http.StatusBadRequest, "Password must be at least 6 characters")
+		return
+	}
+	if n, err := s.store.CountUsers(); err != nil {
+		writeError(w, r, http.StatusInternalServerError, "Could not inspect users")
+		return
+	} else if n > 0 {
+		writeError(w, r, http.StatusConflict, "Nook is already initialized; please sign in instead")
+		return
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "Could not hash password")
+		return
+	}
+	u, err := s.store.CreateInitialAdmin(req.Email, string(hash))
+	if err != nil {
+		if errors.Is(err, store.ErrAlreadyInitialized) {
+			writeError(w, r, http.StatusConflict, "Nook is already initialized; please sign in instead")
+			return
+		}
+		writeStoreError(w, r, err)
+		return
+	}
+	token := newSessionToken()
+	expires := time.Now().UTC().Add(30 * 24 * time.Hour)
+	if err := s.store.CreateSession(u.ID, token, expires.Format("2006-01-02T15:04:05Z")); err != nil {
+		writeError(w, r, http.StatusInternalServerError, "Could not create session")
+		return
+	}
+	s.setSessionCookie(w, r, token)
+	writeJSON(w, http.StatusCreated, map[string]any{"token": token, "user": userDTO(u)})
+}
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var req struct {

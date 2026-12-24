@@ -50,9 +50,8 @@ docker compose up -d --build
 | 项 | 默认值 |
 | --- | --- |
 | 漫画目录（宿主机） | `./comics` → 容器 `/comics` |
-| 数据目录（宿主机） | `./data` → 容器 `/data`（SQLite 数据库、缩略图缓存、初始密码文件） |
-| 管理员邮箱 | `admin@example.com` |
-| 管理员密码 | 留空 → 首次启动自动生成，见下文"首次登录" |
+| 数据目录（宿主机） | `./data` → 容器 `/data`（SQLite 数据库、缩略图缓存） |
+| 管理员账号 | 不预置，第一次打开网页时创建，见下文"首次登录" |
 
 ### 方式二：docker run
 
@@ -65,8 +64,6 @@ docker run -d \
   -p 25600:25600 \
   -v /你的/comics:/comics \
   -v /你的/data:/data \
-  -e ADMIN_EMAIL=admin@example.com \
-  -e ADMIN_PASSWORD=换成你的密码 \
   -e SCAN_ON_STARTUP=true \
   nook:latest
 ```
@@ -76,13 +73,12 @@ Windows（PowerShell）把 `/你的/comics` 换成类似 `D:\Comics` 的绝对�
 ```powershell
 docker run -d --name nook --restart unless-stopped -p 25600:25600 `
   -v "D:\Comics:/comics" -v "D:\KomgaData:/data" `
-  -e ADMIN_EMAIL=admin@example.com -e ADMIN_PASSWORD=换成你的密码 `
   nook:latest
 ```
 
 启动后容器会自动：
 
-1. 首次初始化数据库并创建管理员账号；
+1. 首次初始化数据库（不预置任何账号，管理员在第一次打开网页时创建）；
 2. 为 `/comics` 自动创建一个名为"漫画库"的资料库（`AUTO_LIBRARY=true`）；
 3. 后台扫描该资料库（`SCAN_ON_STARTUP=true`）。
 
@@ -98,7 +94,6 @@ docker pull ghcr.io/<owner>/<repo>:latest
 
 docker run -d --name nook --restart unless-stopped -p 25600:25600 \
   -v /你的/comics:/comics -v /你的/data:/data \
-  -e ADMIN_EMAIL=admin@example.com -e ADMIN_PASSWORD=换成你的密码 \
   ghcr.io/<owner>/<repo>:latest
 ```
 
@@ -109,7 +104,7 @@ docker run -d --name nook --restart unless-stopped -p 25600:25600 \
 需要 Go 1.26+：
 
 ```bash
-go run ./cmd/nook -library-dir ./comics -data-dir ./data -admin-email admin@example.com -admin-password 你的密码 -scan-on-startup
+go run ./cmd/nook -library-dir ./comics -data-dir ./data -scan-on-startup
 # 打开 http://localhost:25600
 ```
 
@@ -253,15 +248,8 @@ vol1.cbz
 
 网页地址：`http://localhost:25600`（或 `http://服务器IP:25600`）。
 
-- **邮箱**：`ADMIN_EMAIL`（默认 `admin@example.com`）。
-- **密码**：
-  - 若设置了 `ADMIN_PASSWORD`（至少 6 位），就是你设置的那个；
-  - 若没设置（`docker-compose.yml` 默认留空），首次启动会生成随机密码：
-    ```bash
-    docker logs nook | grep -i admin
-    # 或者直接查看挂载出来的文件：
-    cat data/initial-admin-password.txt
-    ```
+- **第一次打开网页**：数据库里还没有任何用户，页面会显示「创建管理员账号」表单，填写邮箱和密码（至少 6 位，需二次确认）后提交，即可创建管理员并自动登录。
+  - 系统**不预置默认账号或密码**，也没有初始密码文件；初始化接口 `POST /api/v1/auth/setup` 只在数据库没有任何用户时可用，一旦创建过账号就永久返回 409。
 - 管理员登录后建议在 **右上角头像 → 账号** 里修改密码，并可在此页面创建 **API 密钥**。
 - **用户管理**在 **管理 → 用户**：可新建普通用户、改角色、重置密码、删除用户。每个用户的数据（尤其是阅读进度）完全隔离。
 - 创建用户时如果只选了 `ADMIN` 角色也会自动带上 `USER` 角色（与 Komga 一致）。
@@ -276,7 +264,7 @@ vol1.cbz
 2. 进入 **浏览 / 扩展**，安装扩展仓库里的 **Komga** 扩展（`Komga` source）；
 3. 在 **来源** 里打开 **Komga**，填写：
    - **地址（Address）**：`http://服务器IP:25600`（不需要末尾的 `/`，例如 `http://192.168.1.10:25600`；如果你用了反向代理/HTTPS 就填代理地址）
-   - **邮箱 / 用户名**：你的 Komga 账号邮箱，例如 `admin@example.com`
+   - **邮箱 / 用户名**：你的账号邮箱（第一次打开网页时创建的那个）
    - **密码**：该账号的密码
 4. 保存后即可在"浏览"里看到系列；点进系列能看到**章节列表**——每个章节就是上文所说的压缩包内子文件夹，可单独点开阅读，也可用"下一话/上一话"切换。读完到最后一页（或手动标记已读）会写回进度。
 
@@ -339,18 +327,16 @@ curl -H "X-API-Key: kmg_你的密钥" http://127.0.0.1:25600/api/v1/series
 | --- | --- | --- | --- |
 | `PORT` | `-port` | `25600` | HTTP 监听端口 |
 | `HOST` | `-host` | 空（所有网卡） | 监听地址，如 `127.0.0.1` |
-| `DATA_DIR` | `-data-dir` | `./data`（镜像内 `/data`） | 数据库 `nook.db`（升级时自动从旧 `komga.db` 迁移）、缩略图缓存 `thumbnails/`、`initial-admin-password.txt` |
+| `DATA_DIR` | `-data-dir` | `./data`（镜像内 `/data`） | 数据库 `nook.db`（升级时自动从旧 `komga.db` 迁移）、缩略图缓存 `thumbnails/` |
 | `LIBRARY_DIR` | `-library-dir` | 空（镜像内 `/comics`） | 漫画根目录；配合 `AUTO_LIBRARY` 自动建库 |
 | `LIBRARY_NAME` | `-library-name` | `漫画库` | 自动创建的资料库名称 |
 | `AUTO_LIBRARY` | `-auto-library` | `LIBRARY_DIR` 非空时为 `true` | 若没有 root 为 `LIBRARY_DIR` 的资料库则自动创建 |
-| `ADMIN_EMAIL` | `-admin-email` | `admin@example.com` | 初始管理员邮箱（仅首次、库里没有任何用户时生效） |
-| `ADMIN_PASSWORD` | `-admin-password` | 空（自动生成随机密码写入 `DATA_DIR/initial-admin-password.txt`） | 初始管理员密码，至少 6 位 |
 | `SCAN_ON_STARTUP` | `-scan-on-startup` | `false`（镜像内 `true`） | 启动后后台扫描所有资料库 |
 | `SCAN_INTERVAL_MINUTES` | `-scan-interval-minutes` | `0`（关闭） | 定时重扫间隔（分钟），启动 5 秒后先扫一次再周期执行 |
 | `SERVER_NAME` | — | `Nook` | `/api/v1/server/info` 与页面显示的服务器名 |
 | `TZ` | — | `Asia/Shanghai`（镜像内） | 时区 |
 
-> 修改 `ADMIN_EMAIL` / `ADMIN_PASSWORD` 只对"全新数据库"生效；已有用户后请用网页或 API 改密。
+> 不再有 `ADMIN_EMAIL` / `ADMIN_PASSWORD` 环境变量：全新实例第一次打开网页时由你创建管理员账号，之后在网页或 API 中改密、增删用户。
 > 资料库也可以在网页 **管理 → 资料库** 里添加/编辑/删除，root 必须指向容器内可访问的真实目录（Docker 部署就是 `/comics` 下你映射进来的子目录）。
 
 ### 数据持久化与备份
@@ -374,6 +360,7 @@ curl -H "X-API-Key: kmg_你的密钥" http://127.0.0.1:25600/api/v1/series
 | --- | --- | --- |
 | `GET` | `/api/v1/health` | 健康检查 `{"status":"UP"}`（免认证） |
 | `GET` | `/api/v1/server/info` | `{name, version, hasAdmin, apiVersion}`（免认证） |
+| `POST` | `/api/v1/auth/setup` | 仅当系统还没有任何用户时可用：JSON `{email,password}` 创建首位管理员并登录（`201`），已初始化后返回 `409` |
 | `POST` | `/api/v1/auth/login` | JSON `{email,password}` → `{token,user}` + 设置 `komga_session` Cookie |
 | `POST` | `/login` | 表单登录（浏览器页面） |
 | `POST` | `/api/v1/auth/logout` | 注销当前会话 |

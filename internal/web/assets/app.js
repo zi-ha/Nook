@@ -168,6 +168,29 @@
     document.body.classList.remove('sidebar-open');
     closeModal();
     const name = state.server?.name || 'Nook';
+    // Fresh install: the first visit to the web UI creates the administrator.
+    const setup = !!state.server && state.server.hasAdmin === false;
+    const fields = setup ? `
+              <div class="field">
+                <label for="loginEmail">管理员邮箱</label>
+                <input id="loginEmail" name="email" type="email" autocomplete="username" placeholder="you@example.com" required autofocus>
+              </div>
+              <div class="field">
+                <label for="loginPass">设置密码</label>
+                <input id="loginPass" name="password" type="password" autocomplete="new-password" placeholder="至少 6 位" required>
+              </div>
+              <div class="field">
+                <label for="loginPass2">确认密码</label>
+                <input id="loginPass2" name="password2" type="password" autocomplete="new-password" placeholder="再输入一次密码" required>
+              </div>` : `
+              <div class="field">
+                <label for="loginEmail">邮箱</label>
+                <input id="loginEmail" name="email" type="email" autocomplete="username" placeholder="you@example.com" required autofocus>
+              </div>
+              <div class="field">
+                <label for="loginPass">密码</label>
+                <input id="loginPass" name="password" type="password" autocomplete="current-password" placeholder="输入密码" required>
+              </div>`;
     app.innerHTML = `
       <div class="login-page">
         <section class="login-art">
@@ -194,23 +217,16 @@
         </section>
         <section class="login-panel">
           <div class="login-card">
-            <h2>欢迎回来</h2>
-            <p>登录后继续你的阅读。</p>
+            <h2>${setup ? '欢迎使用' : '欢迎回来'}</h2>
+            <p>${setup ? '第一次使用，请先创建管理员账号。' : '登录后继续你的阅读。'}</p>
             ${notice ? `<div class="form-error">${esc(notice)}</div>` : ''}
             <form id="loginForm" novalidate>
-              <div class="field">
-                <label for="loginEmail">邮箱</label>
-                <input id="loginEmail" name="email" type="email" autocomplete="username" placeholder="admin@example.com" required autofocus>
-              </div>
-              <div class="field">
-                <label for="loginPass">密码</label>
-                <input id="loginPass" name="password" type="password" autocomplete="current-password" placeholder="输入密码" required>
-              </div>
+              ${fields}
               <div class="form-error" id="loginError" style="display:none"></div>
-              <button class="btn btn-primary btn-lg btn-block" id="loginBtn" type="submit" style="margin-top:6px">登录</button>
+              <button class="btn btn-primary btn-lg btn-block" id="loginBtn" type="submit" style="margin-top:6px">${setup ? '创建管理员账号' : '登录'}</button>
             </form>
             <div class="login-foot">
-              首次使用 Docker 部署？管理员账号密码由环境变量 <code>ADMIN_EMAIL</code> / <code>ADMIN_PASSWORD</code> 决定，<br>未设置密码时请查看容器日志。
+              ${setup ? '创建后你就是管理员，可登录后在「管理」里添加资料库、扫描漫画和新建成员。' : '首次访问会引导创建管理员账号，之后可在「管理 → 用户」新增成员或修改密码。'}
             </div>
           </div>
         </section>
@@ -223,21 +239,28 @@
       const email = $('#loginEmail').value.trim();
       const password = $('#loginPass').value;
       err.style.display = 'none';
-      if (!email || !password) { err.textContent = '请输入邮箱和密码'; err.style.display = 'block'; return; }
+      if (!email || !password) { err.textContent = setup ? '请输入邮箱和密码' : '请输入邮箱和密码'; err.style.display = 'block'; return; }
+      if (setup) {
+        if (password.length < 6) { err.textContent = '密码至少需要 6 位'; err.style.display = 'block'; return; }
+        if (password !== $('#loginPass2').value) { err.textContent = '两次输入的密码不一致'; err.style.display = 'block'; return; }
+      }
       btn.disabled = true;
-      btn.innerHTML = `<span class="spinner light"></span> 正在登录…`;
+      btn.innerHTML = `<span class="spinner light"></span> ${setup ? '正在创建…' : '正在登录…'}`;
       try {
-        const data = await api('/api/v1/auth/login', { method: 'POST', body: { email, password }, auth: false });
+        const data = setup
+          ? await api('/api/v1/auth/setup', { method: 'POST', body: { email, password }, auth: false })
+          : await api('/api/v1/auth/login', { method: 'POST', body: { email, password }, auth: false });
+        if (setup && state.server) state.server.hasAdmin = true;
         state.user = data.user;
         await loadLibraries();
         mountShell();
         const target = location.hash && location.hash !== '#/login' ? location.hash : '#/';
         if (location.hash === target) route(); else location.hash = target;
       } catch (ex) {
-        err.textContent = ex.message || '登录失败';
+        err.textContent = ex.message || (setup ? '创建失败' : '登录失败');
         err.style.display = 'block';
         btn.disabled = false;
-        btn.textContent = '登录';
+        btn.textContent = setup ? '创建管理员账号' : '登录';
       }
     });
   }
@@ -2026,6 +2049,7 @@
       state.server = await api('/api/v1/server/info', { auth: false });
       document.title = `${state.server.name || 'Nook'} · 漫画库`;
     } catch (e) { /* default branding */ }
+    if (state.server && state.server.hasAdmin === false) { showLogin(); return; }
     try {
       state.user = await api('/api/v2/users/me', { auth: false });
       await loadLibraries();
