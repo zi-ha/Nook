@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -23,26 +24,34 @@ type bookFilter struct {
 	libraryIDs []string
 	readStatus []string
 	seriesID   string
+	cond       *searchNode
 }
 
-func (s *Server) filterBooks(r *http.Request, searchOverride string) ([]*model.Book, map[string]*model.Progress, error) {
-	u := userFrom(r)
+func queryList(r *http.Request, keys ...string) []string {
+	var out []string
+	for _, k := range keys {
+		out = append(out, multiQuery(r, k)...)
+	}
+	return out
+}
+
+func queryFirst(r *http.Request, keys ...string) string {
+	for _, k := range keys {
+		if v := r.URL.Query().Get(k); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func (s *Server) runBookFilter(userID string, f bookFilter) ([]*model.Book, map[string]*model.Progress, error) {
 	books, err := s.store.ListBooks("", "", "", boolPtr(false))
 	if err != nil {
 		return nil, nil, err
 	}
-	progress, err := s.store.ListProgress(u.ID)
+	progress, err := s.store.ListProgress(userID)
 	if err != nil {
 		return nil, nil, err
-	}
-	f := bookFilter{
-		search:     queryOne(r, "search", ""),
-		libraryIDs: multiQuery(r, "library_id"),
-		readStatus: multiQuery(r, "read_status"),
-		seriesID:   queryOne(r, "series_id", ""),
-	}
-	if searchOverride != "" {
-		f.search = searchOverride
 	}
 	out := make([]*model.Book, 0, len(books))
 	for _, b := range books {
@@ -55,10 +64,27 @@ func (s *Server) filterBooks(r *http.Request, searchOverride string) ([]*model.B
 		if f.search != "" && !matchesSearch(f.search, b.Name, b.Title, b.ArchiveName, b.ArchivePath, b.SeriesTitle) {
 			continue
 		}
+		if !matchBookCondition(f.cond, b, progress[b.ID]) {
+			continue
+		}
 		out = append(out, b)
 	}
 	out = filterBooksByReadStatus(out, progress, f.readStatus)
 	return out, progress, nil
+}
+
+func (s *Server) filterBooks(r *http.Request, searchOverride string) ([]*model.Book, map[string]*model.Progress, error) {
+	u := userFrom(r)
+	f := bookFilter{
+		search:     queryFirst(r, "search"),
+		libraryIDs: queryList(r, "library_id", "libraryId"),
+		readStatus: queryList(r, "read_status", "readStatus"),
+		seriesID:   queryFirst(r, "series_id", "seriesId"),
+	}
+	if searchOverride != "" {
+		f.search = searchOverride
+	}
+	return s.runBookFilter(u.ID, f)
 }
 
 func (s *Server) handleListBooks(w http.ResponseWriter, r *http.Request) {
@@ -81,21 +107,32 @@ func (s *Server) handleListBooks(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListBooksPost(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		FullTextSearch string `json:"fullTextSearch"`
-		Search         string `json:"search"`
+	u := userFrom(r)
+	search, cond, f := parseBookListBody(r)
+	f.search = search
+	f.cond = cond
+	// Also accept query-parameter filters (used by older clients that mix both).
+	if f.search == "" {
+		f.search = queryFirst(r, "search")
 	}
-	_ = decodeJSON(r, &body)
-	search := body.FullTextSearch
-	if search == "" {
-		search = body.Search
+	if f.seriesID == "" {
+		f.seriesID = queryFirst(r, "series_id", "seriesId")
 	}
-	books, progress, err := s.filterBooks(r, search)
+	if len(f.libraryIDs) == 0 {
+		f.libraryIDs = queryList(r, "library_id", "libraryId")
+	}
+	if len(f.readStatus) == 0 {
+		f.readStatus = queryList(r, "read_status", "readStatus")
+	}
+	books, progress, err := s.runBookFilter(u.ID, f)
 	if err != nil {
 		writeError(w, r, http.StatusInternalServerError, "Could not load books")
 		return
 	}
-	field, desc := parseSort(r, "name", "asc")
+	field, desc := parseSort(r, "metadata.numberSort", "asc")
+	if r.URL.Query().Get("sort") == "" {
+		field, desc = "metadata.numberSort", false
+	}
 	sortBooks(books, progress, field, desc)
 	page, size, unpaged := pageParams(r)
 	items := make([]bookDTO, 0, len(books))
@@ -322,8 +359,9 @@ func (s *Server) handleBookFile(w http.ResponseWriter, r *http.Request) {
 	}
 	defer f.Close()
 	w.Header().Set("Content-Type", b.MediaType)
-	w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+url.PathEscape(b.ArchiveName+filepath.Ext(b.ArchiveName)))
-	http.ServeContent(w, r, b.ArchiveName, fi.ModTime(), f)
+	name := path.Base(b.ArchivePath)
+	w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+url.PathEscape(name))
+	http.ServeContent(w, r, name, fi.ModTime(), f)
 }
 
 func (s *Server) handleGetBookProgress(w http.ResponseWriter, r *http.Request) {

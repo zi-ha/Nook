@@ -226,6 +226,30 @@ func (s *Server) handleOPDSSeriesBooks(w http.ResponseWriter, r *http.Request) {
 	opdsFeed(w, "urn:komga:series:"+seriesID, sv.Name, base+r.URL.RequestURI(), links, entries)
 }
 
+// handleOPDSBook serves the single-book OPDS entry (/opds/v1.2/books/{id}).
+// Third-party Komga clients probe this page to discover the original archive
+// download link, which lets them open the CBZ directly instead of falling
+// back to the page-by-page API (and losing folder/chapter structure).
+func (s *Server) handleOPDSBook(w http.ResponseWriter, r *http.Request) {
+	b, err := s.getLiveBook(r.PathValue("id"))
+	if err != nil {
+		writeStoreError(w, r, err)
+		return
+	}
+	base := baseURL(r)
+	title := b.Title
+	if title == "" {
+		title = b.Name
+	}
+	self := base + "/opds/v1.2/books/" + url.PathEscape(b.ID)
+	links := []string{
+		opdsLink("self", self, "application/atom+xml;profile=opds-catalog;kind=acquisition", ""),
+		opdsLink("start", base+"/opds/v1.2/catalog", "application/atom+xml;profile=opds-catalog;kind=navigation", "Home"),
+		opdsLink("up", base+"/opds/v1.2/series/"+url.PathEscape(b.SeriesID), "application/atom+xml;profile=opds-catalog;kind=acquisition", ""),
+	}
+	opdsFeed(w, "urn:komga:book:"+b.ID, title, self, links, []string{s.opdsBookEntry(r, b)})
+}
+
 func (s *Server) handleOPDSLibraries(w http.ResponseWriter, r *http.Request) {
 	libs, err := s.store.ListLibraries()
 	if err != nil {

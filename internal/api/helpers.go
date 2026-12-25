@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -295,6 +296,7 @@ type bookDTO struct {
 	LibraryID        string          `json:"libraryId"`
 	Name             string          `json:"name"`
 	URL              string          `json:"url"`
+	FileName         string          `json:"fileName"`
 	Number           int             `json:"number"`
 	Created          string          `json:"created"`
 	LastModified     string          `json:"lastModified"`
@@ -329,7 +331,6 @@ func nonNilStrings2(in []string) []string {
 }
 
 func bookToDTO(b *model.Book, p *model.Progress) bookDTO {
-	urlName := b.ArchivePath
 	var release *string
 	if b.ReleaseDate != "" {
 		r := b.ReleaseDate
@@ -337,7 +338,8 @@ func bookToDTO(b *model.Book, p *model.Progress) bookDTO {
 	}
 	return bookDTO{
 		ID: b.ID, SeriesID: b.SeriesID, SeriesTitle: b.SeriesTitle, LibraryID: b.LibraryID,
-		Name: b.Name, URL: urlName, Number: int(math.Round(b.NumberSort)),
+		Name: b.Name, URL: "/api/v1/books/" + url.PathEscape(b.ID), FileName: path.Base(b.ArchivePath),
+		Number:  int(math.Round(b.NumberSort)),
 		Created: b.CreatedAt, LastModified: b.UpdatedAt, FileLastModified: fileTime(b.FileMtime),
 		SizeBytes: b.SizeBytes, Size: formatBytes(b.SizeBytes),
 		Media: mediaDTO{Status: "READY", MediaType: b.MediaType, PagesCount: b.PageCount, Comment: "", MediaProfile: "DIVINA"},

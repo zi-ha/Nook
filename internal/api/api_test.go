@@ -231,6 +231,8 @@ type bookT struct {
 	ID               string `json:"id"`
 	SeriesID         string `json:"seriesId"`
 	Name             string `json:"name"`
+	URL              string `json:"url"`
+	FileName         string `json:"fileName"`
 	Number           int    `json:"number"`
 	Size             string `json:"size"`
 	FileHash         string `json:"fileHash"`
@@ -997,5 +999,259 @@ func TestKomgaWebPubManifest(t *testing.T) {
 	checkJSON(t, body, &m2)
 	if m2.Toc == nil || len(m2.Toc) != 0 {
 		t.Fatalf("v02 toc should be empty array, got %s", body)
+	}
+}
+
+// TestKomgaStructuredSearchList covers POST /api/v1/books/list and
+// /api/v1/series/list with the structured Komga search body. Clients such as
+// Long Vacation Reader use these endpoints with a `condition` tree and no
+// query parameters; before the fix every series listed all books in the
+// library (e.g. "647 章") instead of only its own volumes.
+func TestKomgaStructuredSearchList(t *testing.T) {
+	e := setup(t)
+
+	status, body, _ := e.do(e.admin, "GET", "/api/v1/libraries", nil)
+	if status != 200 {
+		t.Fatalf("libraries: %d %s", status, body)
+	}
+	var libs []struct {
+		ID string `json:"id"`
+	}
+	checkJSON(t, body, &libs)
+	if len(libs) != 1 {
+		t.Fatalf("expected 1 library, got %+v", libs)
+	}
+	libID := libs[0].ID
+
+	var mainSeries, otherSeries seriesT
+	for _, s := range getSeries(e, e.admin) {
+		switch s.Name {
+		case "测试漫画":
+			mainSeries = s
+		case "另一部":
+			otherSeries = s
+		}
+	}
+	if mainSeries.ID == "" || otherSeries.ID == "" {
+		t.Fatalf("series missing: %+v %+v", mainSeries, otherSeries)
+	}
+
+	listBooks := func(client *http.Client, query string, payload any) []bookT {
+		t.Helper()
+		status, body, _ := e.do(client, "POST", "/api/v1/books/list?unpaged=true"+query, payload)
+		if status != 200 {
+			t.Fatalf("POST books/list%s: %d %s", query, status, body)
+		}
+		var pg pageT[bookT]
+		checkJSON(t, body, &pg)
+		for _, b := range pg.Content {
+			if b.SeriesID != mainSeries.ID && b.SeriesID != otherSeries.ID {
+				t.Fatalf("unexpected book series %q", b.SeriesID)
+			}
+		}
+		return pg.Content
+	}
+
+	// Standard BookSearch exactly as sent by Long Vacation Reader:
+	// allOf[seriesId is, deleted isFalse, mediaStatus is READY] with
+	// ?unpaged=true&sort=numberSort,asc. Before the fix this returned every
+	// book in the library for every series.
+	cond := map[string]any{"condition": map[string]any{"allOf": []any{
+		map[string]any{"seriesId": map[string]any{"operator": "is", "value": mainSeries.ID}},
+		map[string]any{"deleted": map[string]any{"operator": "isFalse"}},
+		map[string]any{"mediaStatus": map[string]any{"operator": "is", "value": "READY"}},
+	}}}
+	books := listBooks(e.admin, "&sort=numberSort,asc", cond)
+	if len(books) != 4 {
+		t.Fatalf("series condition returned %d books, want 4: %+v", len(books), books)
+	}
+	for i, b := range books {
+		if b.SeriesID != mainSeries.ID {
+			t.Errorf("book %d belongs to series %s, want %s", i, b.SeriesID, mainSeries.ID)
+		}
+	}
+	if books[0].Name != "v01" || books[3].Name != "v04" {
+		t.Errorf("books order wrong: %+v", books)
+	}
+
+	// Nested allOf + title beginsWith + mediaStatus.
+	nested := map[string]any{"condition": map[string]any{"allOf": []any{
+		map[string]any{"libraryId": map[string]any{"operator": "is", "value": libID}},
+		map[string]any{"mediaStatus": map[string]any{"operator": "is", "value": "READY"}},
+		map[string]any{"title": map[string]any{"operator": "beginsWith", "value": "v0"}},
+	}}}
+	if got := listBooks(e.admin, "", nested); len(got) != 4 {
+		t.Fatalf("nested condition returned %d books, want 4", len(got))
+	}
+
+	// anyOf: readStatus READ or IN_PROGRESS after marking v04 completed.
+	status, _, _ = e.do(e.admin, "PATCH", "/api/v1/books/"+books[3].ID+"/read-progress", map[string]any{"completed": true})
+	if status != 204 {
+		t.Fatalf("mark completed: %d", status)
+	}
+	anyCond := map[string]any{"condition": map[string]any{"allOf": []any{
+		map[string]any{"seriesId": map[string]any{"operator": "is", "value": mainSeries.ID}},
+		map[string]any{"anyOf": []any{
+			map[string]any{"readStatus": map[string]any{"operator": "is", "value": "READ"}},
+			map[string]any{"readStatus": map[string]any{"operator": "is", "value": "IN_PROGRESS"}},
+		}},
+	}}}
+	got := listBooks(e.admin, "", anyCond)
+	if len(got) != 1 || got[0].ID != books[3].ID {
+		t.Fatalf("readStatus anyOf returned %+v, want only completed v04", got)
+	}
+
+	// Flat legacy body fields are accepted as a fallback.
+	if got := listBooks(e.admin, "", map[string]any{"seriesId": otherSeries.ID}); len(got) != 1 || got[0].Name != "另一部" {
+		t.Fatalf("flat seriesId body returned %+v", got)
+	}
+
+	// Non-admin readers can use the same endpoint.
+	if got := listBooks(e.alice, "", cond); len(got) != 4 {
+		t.Fatalf("reader series condition returned %d books, want 4", len(got))
+	}
+
+	// POST /series/list with the structured body filters series too.
+	var seriesPage pageT[seriesT]
+	// Client series/list body uses only a deleted condition plus paging/sort.
+	status, body, _ = e.do(e.admin, "POST", "/api/v1/series/list?page=0&size=24&sort=metadata.titleSort,asc", map[string]any{
+		"condition": map[string]any{"allOf": []any{
+			map[string]any{"deleted": map[string]any{"operator": "isFalse"}},
+		}},
+	})
+	if status != 200 {
+		t.Fatalf("POST series/list deleted: %d %s", status, body)
+	}
+	checkJSON(t, body, &seriesPage)
+	if len(seriesPage.Content) != 2 {
+		t.Fatalf("series deleted condition returned %d series, want 2", len(seriesPage.Content))
+	}
+
+	status, body, _ = e.do(e.admin, "POST", "/api/v1/series/list?unpaged=true", map[string]any{
+		"condition": map[string]any{"allOf": []any{
+			map[string]any{"title": map[string]any{"operator": "contains", "value": "测试"}},
+		}},
+	})
+	if status != 200 {
+		t.Fatalf("POST series/list: %d %s", status, body)
+	}
+	checkJSON(t, body, &seriesPage)
+	if len(seriesPage.Content) != 1 || seriesPage.Content[0].Name != "测试漫画" {
+		t.Fatalf("series title condition returned %+v", seriesPage.Content)
+	}
+
+	status, body, _ = e.do(e.admin, "POST", "/api/v1/series/list?unpaged=true", map[string]any{
+		"condition": map[string]any{"allOf": []any{
+			map[string]any{"libraryId": map[string]any{"operator": "is", "value": libID}},
+		}},
+	})
+	if status != 200 {
+		t.Fatalf("POST series/list library: %d %s", status, body)
+	}
+	checkJSON(t, body, &seriesPage)
+	if len(seriesPage.Content) != 2 {
+		t.Fatalf("series library condition returned %d series, want 2", len(seriesPage.Content))
+	}
+}
+
+// TestKomgaOriginalFileChain guards the handshake third-party Komga readers
+// (e.g. 悠长漫影) use to read the original archive instead of the page API:
+// book detail exposes url + fileName, /file/{fileName} returns the CBZ with
+// byte-range support, and the single-book OPDS entry advertises the file.
+func TestKomgaOriginalFileChain(t *testing.T) {
+	e := setup(t)
+	all := getSeries(e, e.admin)
+	var mainSeries seriesT
+	for _, s := range all {
+		if s.Name == "测试漫画" {
+			mainSeries = s
+		}
+	}
+	if mainSeries.ID == "" {
+		t.Fatal("测试漫画 series missing")
+	}
+	var v01 bookT
+	for _, b := range getBooks(e, e.admin, mainSeries.ID) {
+		if b.Name == "v01" {
+			v01 = b
+		}
+	}
+	if v01.ID == "" {
+		t.Fatal("v01 book missing")
+	}
+
+	status, body, _ := e.do(e.admin, "GET", "/api/v1/books/"+v01.ID, nil)
+	if status != 200 {
+		t.Fatalf("get book: %d %s", status, body)
+	}
+	var detail struct {
+		URL      string `json:"url"`
+		FileName string `json:"fileName"`
+		Media    struct {
+			MediaType  string `json:"mediaType"`
+			PagesCount int    `json:"pagesCount"`
+		} `json:"media"`
+	}
+	checkJSON(t, body, &detail)
+	if detail.URL != "/api/v1/books/"+v01.ID {
+		t.Errorf("book url=%q, want /api/v1/books/%s", detail.URL, v01.ID)
+	}
+	if detail.FileName != "v01.cbz" {
+		t.Errorf("book fileName=%q, want v01.cbz", detail.FileName)
+	}
+	if detail.Media.MediaType != "application/zip" || detail.Media.PagesCount != 4 {
+		t.Errorf("book media=%+v", detail.Media)
+	}
+
+	// /file/{fileName} is the first concrete endpoint clients try. The
+	// returned archive keeps its folder structure, which is what lets the
+	// reader show sub-folders/chapters.
+	status, body, hdr := e.do(e.admin, "GET", "/api/v1/books/"+v01.ID+"/file/v01.cbz", nil)
+	if status != 200 || hdr.Get("Content-Type") != "application/zip" {
+		t.Fatalf("book file by name: %d ct=%q", status, hdr.Get("Content-Type"))
+	}
+	if !strings.Contains(hdr.Get("Content-Disposition"), "v01.cbz") {
+		t.Errorf("Content-Disposition=%q", hdr.Get("Content-Disposition"))
+	}
+	zr, err := zip.NewReader(bytes.NewReader(body), int64(len(body)))
+	if err != nil {
+		t.Fatalf("download is not a valid zip: %v", err)
+	}
+	foundChapterDir := false
+	for _, f := range zr.File {
+		if f.Name == "第1话/001.png" {
+			foundChapterDir = true
+		}
+	}
+	if !foundChapterDir {
+		t.Error("downloaded archive lost its nested chapter folder")
+	}
+
+	// Byte ranges must work so remote zip engines can read the central
+	// directory without downloading the whole file first.
+	req, err := http.NewRequest("GET", e.srv.URL+"/api/v1/books/"+v01.ID+"/file", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Range", "bytes=0-3")
+	resp, err := e.admin.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rb, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusPartialContent || resp.Header.Get("Content-Range") == "" || string(rb) != "PK\x03\x04" {
+		t.Errorf("range request: status=%d content-range=%q body=%q", resp.StatusCode, resp.Header.Get("Content-Range"), rb)
+	}
+
+	// Single-book OPDS entry. Clients parse acquisition links from this page
+	// as another way to locate the original file.
+	status, body, hdr = e.do(e.admin, "GET", "/opds/v1.2/books/"+v01.ID, nil)
+	if status != 200 || !strings.HasPrefix(hdr.Get("Content-Type"), "application/atom+xml") {
+		t.Fatalf("opds book: %d ct=%q", status, hdr.Get("Content-Type"))
+	}
+	s := string(body)
+	if !strings.Contains(s, `rel="http://opds-spec.org/acquisition"`) || !strings.Contains(s, "/api/v1/books/"+v01.ID+"/file") {
+		t.Errorf("opds book entry missing acquisition link: %s", s)
 	}
 }

@@ -44,14 +44,15 @@ type seriesFilter struct {
 	libraryIDs []string
 	readStatus []string
 	statuses   []string
+	cond       *searchNode
 }
 
 func parseSeriesFilter(r *http.Request, searchOverride string) seriesFilter {
 	f := seriesFilter{
-		search:     queryOne(r, "search", ""),
-		libraryIDs: multiQuery(r, "library_id"),
-		readStatus: multiQuery(r, "read_status"),
-		statuses:   append(multiQuery(r, "status"), multiQuery(r, "series_status")...),
+		search:     queryFirst(r, "search"),
+		libraryIDs: queryList(r, "library_id", "libraryId"),
+		readStatus: queryList(r, "read_status", "readStatus", "series_read_status"),
+		statuses:   queryList(r, "status", "series_status", "seriesStatus"),
 	}
 	if searchOverride != "" {
 		f.search = searchOverride
@@ -73,6 +74,9 @@ func (f seriesFilter) apply(views []*model.SeriesView, books []*model.Book) []*m
 			continue
 		}
 		if !f.matchReadStatus(sv) {
+			continue
+		}
+		if !matchSeriesCondition(f.cond, sv) {
 			continue
 		}
 		if f.search != "" {
@@ -132,21 +136,20 @@ func (s *Server) handleListSeries(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListSeriesPost(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r)
-	var body struct {
-		FullTextSearch string `json:"fullTextSearch"`
-		Search         string `json:"search"`
-	}
-	_ = decodeJSON(r, &body)
-	search := body.FullTextSearch
+	search, cond, libs, readStatuses := parseSeriesListBody(r)
 	if search == "" {
-		search = body.Search
+		search = queryFirst(r, "search")
 	}
 	views, books, _, err := s.loadSeriesViews(u.ID)
 	if err != nil {
 		writeError(w, r, http.StatusInternalServerError, "Could not load series")
 		return
 	}
-	filtered := parseSeriesFilter(r, search).apply(views, books)
+	f := parseSeriesFilter(r, search)
+	f.cond = cond
+	f.libraryIDs = append(f.libraryIDs, libs...)
+	f.readStatus = append(f.readStatus, readStatuses...)
+	filtered := f.apply(views, books)
 	field, desc := parseSort(r, "metadata.titleSort", "asc")
 	sortSeriesViews(filtered, field, desc)
 	page, size, unpaged := pageParams(r)

@@ -4,6 +4,7 @@ Nook 是一个用 Go 写的、**与 Komga 协议兼容**的自托管漫画库服
 
 - **一个压缩包 = 一本书（book）**：不管压缩包内部有多少层子文件夹，都只算这一本书；所有图片按**完整路径自然排序**（`第1话/`、`第2话/`、`第10话/`，`Ch.1`、`Ch.2`）拼成这本书的页面流，不会把每个子文件夹都拆成单独的封面；
 - **卷内章节导航（对齐 Komga 的 EPUB 方法）**：展示层每卷只有一个封面（一个压缩包），同时像 Komga 给 EPUB 生成目录（TOC）一样，Nook 为每个压缩包生成符合 Readium WebPub/DiViNa 规范的清单：`GET /api/v1/books/{id}/manifest` 的 `toc` 列出卷内章节（来自压缩包内子文件夹）及对应起始页，Nook 网页阅读器直接读取这份 `toc` 做章节目录；标准 Komga 漫画客户端（Mihon/Panels 等）仍按 Komga 的 DiViNa 模型只看到"一本一卷"连续阅读；
+- **原文件下载链（兼容第三方 App 的"子目录"）**：除了逐页接口，Nook 完整实现了 Komga 的原文件下载链路：`GET /api/v1/books/{id}` 返回 Komga 规范的 `fileName` 与 `url`，`GET /api/v1/books/{id}/file`（及 `/file/{fileName}`）下载原始压缩包并支持 HTTP Range，`GET /opds/v1.2/books/{id}` 提供单本 OPDS 入口与 acquisition 链接。像「悠长漫影」这类会优先拉取原文件、再用自己的 ZIP 引擎解析压缩包结构的阅读器，拿到原始 CBZ 后即可像读本地文件一样在目录抽屉里显示卷内「子目录」；只有当客户端回落逐页 API 时才只剩连续的页面流；
 - **直接包含压缩包的文件夹 = 一个系列（series）**：例如 `海贼王/vol1.cbz`、`海贼王/vol2.cbz` 同属系列"海贼王"；不同目录（包括嵌套目录）各自独立成系列，不会混在一起；直接放在资料库根目录的压缩包各自成系列（系列名 = 压缩包名）；
 - **不自动建库**：程序不会默认把 `comics` 或任何目录当成资料库；首次打开网页创建管理员后，在 **管理 → 资料库** 中手动添加资料库根目录，可直接用「浏览…」在服务器目录树里选文件夹；
 - **元数据管理**：自动读取压缩包里的 `ComicInfo.xml`（标题、系列、作者、简介、出版社、标签、语言、发售日、阅读方向等），可在网页端编辑系列/章节元数据，支持字段级**锁定**（锁定后重新扫描或刷新元数据不会覆盖）；
@@ -395,7 +396,7 @@ curl -H "X-API-Key: kmg_你的密钥" http://127.0.0.1:25600/api/v1/series
 | `GET/PUT` | `/api/v1|v2/series/{id}/read-progress/tachiyomi` | 系列 Tachiyomi 进度（`lastBookNumberSortRead`、`lastReadContinuousNumberSort`、`maxNumberSort`、v1 `lastReadContinuousIndex`） |
 | `GET` | `/api/v1/series/{id}/collections` | 系列所属集合 |
 | `GET` | `/api/v1/books`、`/api/v1/books/latest`、`/api/v1/books/ondeck` | 书籍列表（`search/library_id/read_status/series_id/sort` 等）/ 最新 / 在读 |
-| `POST` | `/api/v1/books/list` | 批量取书籍（按 ID） |
+| `POST` | `/api/v1/books/list` | 按 Komga `BookSearch` 条件查询书籍（`condition` 的 `allOf`/`anyOf` 及 `seriesId`、`libraryId`、`mediaStatus`、`readStatus`、`deleted`、`title`、`tag` 等，支持 `unpaged/page/size/sort`）；`series/list` 同样支持 `SeriesSearch` 条件 |
 | `GET` | `/api/v1/books/{id}`、`/previous`、`/next` | 单本详情 / 同系列上一话、下一话 |
 | `GET/PATCH` | `/api/v1/books/{id}/metadata` | 读取 / 修改章节元数据（标题、简介、章节号、排序号、发售日、作者、标签、出版社、语言、年龄分级，含字段锁）（PATCH 需管理员） |
 | `POST` | `/api/v1/books/{id}/analyze`、`/metadata/refresh` | 重新分析所在压缩包 / 刷新该章节 ComicInfo 元数据，`202`（管理员） |
@@ -404,7 +405,7 @@ curl -H "X-API-Key: kmg_你的密钥" http://127.0.0.1:25600/api/v1/series
 | `GET` | `/api/v1/books/{id}/chapters` | Nook 扩展：本书由压缩包内子文件夹派生的章节导航（`index/title/path/startPage/pageCount`，1 起始页码）；无内部分章时返回 `[]`（网页阅读器优先读 manifest `toc`，仅在拿不到时兜底） |
 | `GET` | `/api/v1/books/{id}/pages/{pageNumber}` | 页面图片（支持 `?zero_based=true`、`ETag`/`If-None-Match` 304、`Content-Disposition`） |
 | `GET` | `/api/v1/books/{id}/pages/{pageNumber}/thumbnail` | 单页原图/缩略图（同页面接口） |
-| `GET` | `/api/v1/books/{id}/file`、`/thumbnail`、`/thumbnails` | 下载原压缩包 / 封面 JPEG / 封面元数据 |
+| `GET` | `/api/v1/books/{id}/file`、`/file/{fileName}`、`/thumbnail`、`/thumbnails` | 下载原压缩包（支持 `Range`/`206`，供客户端直接解析压缩包结构）/ 封面 JPEG / 封面元数据 |
 | `GET/PATCH/DELETE` | `/api/v1/books/{id}/read-progress` | 读取 / 更新（`{page?, completed?}`）/ 删除进度 |
 
 ### 书单与集合
@@ -430,6 +431,7 @@ curl -H "X-API-Key: kmg_你的密钥" http://127.0.0.1:25600/api/v1/series
 | `/opds/v1.2/series/{id}` | 系列详情（书籍条目带 PSE 分页流） |
 | `/opds/v1.2/libraries`、`/libraries/{id}` | 资料库 |
 | `/opds/v1.2/books/latest` | 最新书籍 |
+| `/opds/v1.2/books/{id}` | 单本 OPDS 入口（含原文件 acquisition 链接，供第三方客户端发现原文件） |
 | `/opds/v1.2/books/{id}/pages/{page}` | 页面图片流（PSE） |
 | `/opds/v1.2/keep-reading` | 继续阅读 |
 | `/opds/v1.2/readlists`、`/readlists/{id}` | 书单 |
@@ -451,7 +453,11 @@ curl -H "X-API-Key: kmg_你的密钥" http://127.0.0.1:25600/api/v1/series
 
 **为什么压缩包里的子文件夹没有变成单独的章节/封面？**
 这是有意与 Komga 对齐的行为（类似 EPUB 整本书一个文件）：**每个压缩包就是 1 本书（1 卷）**，在资料库/系列列表和第三方 Komga 客户端里都只占 1 个封面；内部所有子文件夹里的图片只是这本书的页面，按完整路径自然排序。子文件夹不会生成额外的书或封面，也不会出现一个压缩包变成一堆封面、或者不同系列混在一起的情况。
-不过 Komga 的 EPUB 之所以能在"一本书"里选章节，是因为 EPUB 自带目录（TOC）并通过 WebPub manifest 的 `toc` 暴露给阅读器；Nook 把同样的机制用在了压缩包上：`GET /api/v1/books/{id}/manifest` 返回的 `toc` 列出本卷章节及起始页，**Nook 网页阅读器**（手机浏览器也行）直接读取它，在目录抽屉里列出「本卷章节」，点击跳到对应章节的起始页，顶栏显示当前章节名；支持 WebPub manifest 的阅读器也能读到这份目录。第三方漫画客户端（Mihon / Panels 等）只消费 Komga 的 DiViNa 页面接口、没有书内目录这一层，因此它们只显示整卷连续阅读（这类客户端对 Komga 的 EPUB TOC 同样不显示）；如果希望在这些 App 里按话切换并拥有每话独立进度，需要把每一话分别打包为单独的 `.cbz` 放在同一个系列文件夹下。书与系列的分组规则见上文「[扫描与分组规则](#扫描与分组规则)」。中文路径与 GBK 编码的 ZIP 文件名会自动处理；若压缩包本身损坏（warnings 会给出提示），请重新打包。
+不过 Komga 的 EPUB 之所以能在"一本书"里选章节，是因为 EPUB 自带目录（TOC）并通过 WebPub manifest 的 `toc` 暴露给阅读器；Nook 把同样的机制用在了压缩包上：`GET /api/v1/books/{id}/manifest` 返回的 `toc` 列出本卷章节及起始页，**Nook 网页阅读器**（手机浏览器也行）直接读取它，在目录抽屉里列出「本卷章节」，点击跳到对应章节的起始页，顶栏显示当前章节名；支持 WebPub manifest 的阅读器也能读到这份目录。
+
+第三方漫画客户端（Mihon / Panels 等）只消费 Komga 的系列/书籍/页面接口、不会请求 manifest 的 `toc`，因此它们只显示整卷连续阅读（这类客户端对 Komga 的 EPUB TOC 同样不显示；悠长漫影把系列里的每个 book 当作一个章节，所以它能看到的是"卷"，看不到压缩包内部的子文件夹章节——另有下面的例外）。在手机浏览器打开 Nook 网页版即可像 Komga 的 EPUB 阅读器一样选卷内章节。
+
+**例外：悠长漫影这类支持"原文件阅读"的客户端可以显示卷内子目录。** 它在 Komga 源下会先尝试通过 `GET /api/v1/books/{id}` 的 `fileName`/`url`、`/api/v1/books/{id}/file`（含 `/file/{fileName}`）、`/download` 以及 OPDS 单本入口获取原始压缩包（需要服务端支持 `Range`）；拿到 CBZ 后走自己的本地 ZIP 引擎，压缩包内的子文件夹就会像本地打开文件一样出现在目录抽屉的「子目录」页签里（与截图中的本地文件行为一致）。只有原文件链失败时它才回落逐页 API，此时不再有子目录。Nook 已补齐这条链路（`fileName`、Komga 风格 `url`、带 `Range` 的 `/file` 与 `/file/{fileName}`、`/opds/v1.2/books/{id}`）；排查时可在服务日志里看是否有 `GET /api/v1/books/{id}/file` 返回 `200`/`206`，若没有则说明客户端没走原文件——可尝试在客户端里重新添加/刷新该 Komga 书源。如果希望在第三方 App 里按话切换并拥有每话独立进度，另一种办法是把每一话分别打包为单独的 `.cbz` 放在同一个系列文件夹下。书与系列的分组规则见上文「[扫描与分组规则](#扫描与分组规则)」。中文路径与 GBK 编码的 ZIP 文件名会自动处理；若压缩包本身损坏（warnings 会给出提示），请重新打包。
 
 **CBR 打不开 / 很慢？**
 CBR 由纯 Go 解码器读取。非固实 RAR 通常很快；固实（solid）RAR 每次翻页会重新解码，建议解压后重新压成 `.cbz`（ZIP）以获得最佳体验。
